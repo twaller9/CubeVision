@@ -22,6 +22,11 @@ Look at a Rubik's cube through Meta Ray-Ban glasses and get CFOP coaching in you
 | `backend/cubevision/tracker.py` | Live session: scanning → solving → solved. Follows the user's turns from what the camera sees. If the user makes a wrong move, it re-plans. |
 | `backend/cubevision/plugins.py` | **Plug-in points for the vision model and speech-to-speech.** |
 | `backend/cubevision/server.py` | FastAPI app: device WebSocket, REST test API, simulator, dashboard at `/`. |
+| `backend/cubevision/agent.py` | The voice agent: a local LLM (llama.cpp, OpenAI-compatible) given the live cube state and the recent conversation. |
+| `backend/cubevision/conversation.py` | Conversation log per session (user transcripts and agent lines). Kept in memory and appended to `backend/data/conversations/<session>.jsonl`. |
+| `backend/cubevision/remote_speech.py` | Speech plug-in that connects the backend to the speech service. Streams mic audio for transcription, emits transcripts, and speaks replies. |
+| `speech/` | Separate speech service (Python 3.12): Parakeet-RNNT-1.1B for speech-to-text, Kokoro-82M for text-to-speech, Silero for voice activity detection. |
+| `frontend/` | Nuxt web app: agent avatar, hands-free mic, and a live transcript of the conversation. |
 | `mobile/` | Expo (React Native) relay app for Android and iPhone. The Meta Wearables Device Access Toolkit 1.0.1 is wrapped in a local Expo module, `mobile/modules/cube-glasses`: Kotlin for Android, Swift for iOS. |
 
 ## Run the web app
@@ -42,6 +47,37 @@ From the command line:
 .venv/bin/python scripts/feed.py file scripts/example_observations.json  # pipe in your own squares
 .venv/bin/python scripts/feed.py solve                                  # follow the coach to solved
 ```
+
+## Run speech-to-speech
+
+Four processes: your llama.cpp server, the speech service, the backend and the web app. The speech service keeps NeMo and torch out of the main backend. Run **one** speech service at a time: each one holds about 6–10 GB of RAM while Parakeet runs on the CPU.
+
+```bash
+# 1. Speech service: Parakeet STT + Kokoro TTS + Silero VAD on :8001
+cd speech
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python --index-strategy unsafe-best-match \
+    --extra-index-url https://download.pytorch.org/whl/cu128 -r requirements.txt
+.venv/bin/uvicorn cubespeech.server:app --host 127.0.0.1 --port 8001
+
+# 2. Backend, with the speech plug-in
+cd backend
+CUBEVISION_SPEECH=cubevision.remote_speech:RemoteSpeech \
+    .venv/bin/uvicorn cubevision.server:app --host 0.0.0.0 --port 8000
+
+# 3. Web app
+cd frontend && npm install && npm run dev      # http://localhost:3000
+```
+
+Click **Start talking** and speak. Voice activity detection decides when you've finished an utterance. Your words appear in the transcript, then the agent answers with speech, using the live cube state as context. The mic is paused while the agent is talking so it doesn't transcribe its own voice.
+
+- **LLM.** `CUBEVISION_LLM_URL` defaults to `http://127.0.0.1:8080/v1`; set it to `off` to have the agent repeat what you said. `CUBEVISION_LLM_MODEL` defaults to `unsloth/Qwen3.5-9B-GGUF:Q8_0`; set it to `auto` to use whichever model the server reports as loaded. Qwen's thinking mode is switched off for each request because it adds seconds to every reply; set `CUBEVISION_LLM_THINK=1` to keep it on.
+- **Conversation history.** Each session's history lives in the backend, so a page reload or a second viewer sees the same transcript, and it survives restarts. It's stored in `backend/data/conversations/` (or `$CUBEVISION_DATA/conversations/`). Read it with `GET /api/<session>/conversation`, and clear it with `DELETE` on the same path or the **Clear** button.
+
+- **Devices.** Parakeet runs on the CPU by default, leaving the GPU to llama.cpp; it takes about 0.25 s to transcribe a 4 s utterance. `CUBESPEECH_STT_DEVICE=cuda` runs it in fp16 on the GPU (about 2.7 GB of VRAM). `auto` uses the GPU when at least 3.5 GB is free when the service starts, which can leave too little room for an LLM that loads later. Kokoro runs on the CPU (`CUBESPEECH_TTS_DEVICE`) and is about 15× faster than real time.
+- **Voice.** Change it with `CUBESPEECH_VOICE`; the default is `af_heart`.
+- **Speech service API.** Without the backend, you can call `POST /tts {"text"}` to get a WAV, `POST /stt` with raw PCM16 at 16 kHz to get `{"text"}`, or stream audio to `WS /ws/listen` for VAD-segmented transcripts.
+- **Missing words.** Install `espeak-ng` so Kokoro can pronounce words that aren't in its dictionary.
 
 ## Vision model contract (for the vision side)
 

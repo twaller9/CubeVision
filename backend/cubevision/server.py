@@ -13,6 +13,7 @@ Device WebSocket protocol  (/ws/device?session=default)
         {"type": "config", "level": "full"|"2look", "cross_color": "W"}
         {"type": "observations", "faces": [...]}       # bypass vision (testing)
         {"type": "load_state", "state": "<54 colour chars>"}
+        {"type": "clear_conversation"}
   server -> phone, text JSON events, e.g.
         {"type": "step", "say": "...", "step": {...}, "audio_b64": "...", "audio_format": "mp3"}
         The phone plays audio_b64 if present, otherwise speaks "say" with on-device TTS.
@@ -31,6 +32,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from .assemble import FaceObservation, observation_of
+from .conversation import store as conversation
 from .cube import FACES, FACE_TURNS, SOLVED, apply, centers
 from .pieces import validate
 from .plugins import load_speech, load_vision
@@ -52,6 +54,7 @@ class Hub:
         self.sessions: dict[str, Session] = {}
         self.devices: dict[str, set[WebSocket]] = {}
         self.viewers: dict[str, set[WebSocket]] = {}
+        self.audio_viewers: set[WebSocket] = set()  # viewers that play agent speech
         self.busy: dict[str, bool] = {}
 
     def session(self, sid: str) -> Session:
@@ -63,6 +66,7 @@ class Hub:
         if not events:
             return
         sess = self.session(sid)
+        conversation.record_events(sid, events)
         speech.context(sid, sess.snapshot())
         for ev in events:
             if ev.get("say"):
@@ -73,7 +77,7 @@ class Hub:
                     audio = None
                 if audio:
                     ev["audio_b64"] = base64.b64encode(audio).decode()
-                    ev.setdefault("audio_format", "mp3")
+                    ev.setdefault("audio_format", getattr(speech, "audio_format", "mp3"))
         for ws in list(self.devices.get(sid, ())):
             try:
                 for ev in events:
@@ -85,14 +89,17 @@ class Hub:
     async def update_viewers(self, sid: str, events: list[dict]):
         snap = self.session(sid).snapshot()
         msg = {"events": [{k: v for k, v in e.items() if k != "audio_b64"} for e in events], "snapshot": snap}
+        with_audio = {"events": events, "snapshot": snap}
         for ws in list(self.viewers.get(sid, ())):
             try:
-                await ws.send_json(msg)
+                await ws.send_json(with_audio if ws in self.audio_viewers else msg)
             except Exception:
                 self.viewers[sid].discard(ws)
 
 
 hub = Hub()
+if hasattr(speech, "attach"):
+    speech.attach(hub.emit)  # lets the speech plug-in push transcripts/replies
 
 
 def _parse_faces(faces: list[dict]) -> list[FaceObservation]:
@@ -138,6 +145,9 @@ async def handle_command(sid: str, msg: dict) -> list[dict]:
         return sess.on_frame(_parse_faces(msg.get("faces", [])))
     if t == "load_state":
         return sess.load_state(msg["state"].upper())
+    if t == "clear_conversation":
+        conversation.clear(sid)
+        return [{"type": "conversation_cleared"}]
     return [{"type": "warning", "message": f"unknown message type {t!r}"}]
 
 
@@ -168,18 +178,37 @@ async def ws_device(ws: WebSocket, session: str = "default"):
 
 
 @app.websocket("/ws/viewer")
-async def ws_viewer(ws: WebSocket, session: str = "default"):
+async def ws_viewer(ws: WebSocket, session: str = "default", audio: bool = False):
+    """Dashboard / web app. With ?audio=1 the viewer also gets `audio_b64` to play, and
+    may stream its own mic up as binary 0x02 + PCM16 mono 16 kHz (same as the phone).
+    Text {"type": "listen", "action": "pause"|"resume"|"reset"} controls the VAD stream."""
     await ws.accept()
     hub.viewers.setdefault(session, set()).add(ws)
-    await ws.send_json({"events": [], "snapshot": hub.session(session).snapshot()})
+    if audio:
+        hub.audio_viewers.add(ws)
+    await ws.send_json({"events": [], "snapshot": hub.session(session).snapshot(),
+                        "conversation": conversation.history(session)})
     try:
         while True:
-            msg = await ws.receive_json()
-            await hub.emit(session, await handle_command(session, msg))
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            if msg.get("bytes"):
+                data: bytes = msg["bytes"]
+                if data[0] == AUDIO:
+                    await hub.emit(session, await speech.on_audio(session, data[1:]) or [])
+            elif msg.get("text"):
+                cmd = json.loads(msg["text"])
+                if cmd.get("type") == "listen":
+                    if hasattr(speech, "control"):
+                        await speech.control(session, {"type": cmd.get("action")})
+                    continue
+                await hub.emit(session, await handle_command(session, cmd))
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
         hub.viewers.get(session, set()).discard(ws)
+        hub.audio_viewers.discard(ws)
 
 
 # ------------------------------------------------------------------ REST (testing)
@@ -218,6 +247,17 @@ async def post_state(session: str, body: StateIn):
     events = await handle_command(session, {"type": "load_state", "state": body.state})
     await hub.emit(session, events)
     return {"events": events}
+
+
+@app.get("/api/{session}/conversation")
+async def get_conversation(session: str):
+    return conversation.history(session)
+
+
+@app.delete("/api/{session}/conversation")
+async def delete_conversation(session: str):
+    await hub.emit(session, await handle_command(session, {"type": "clear_conversation"}))
+    return {"ok": True}
 
 
 @app.get("/api/{session}")

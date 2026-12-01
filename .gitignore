@@ -17,3 +17,6 @@ dist/
 # Expo / iOS generated files
 .expo/
 **/ios/Pods/
+
+# Runtime data (conversation logs)
+backend/data/

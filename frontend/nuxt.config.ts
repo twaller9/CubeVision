@@ -4,6 +4,13 @@ export default defineNuxtConfig({
   devtools: { enabled: true },
   ssr: false,
   css: ['~/assets/css/tokens.css'],
+  runtimeConfig: {
+    public: {
+      // Backend WebSocket base, e.g. ws://192.168.1.20:8000. Empty = same host, port 8000.
+      backendWs: '', // NUXT_PUBLIC_BACKEND_WS
+      session: 'default' // NUXT_PUBLIC_SESSION
+    }
+  },
   app: {
     head: {
       link: [

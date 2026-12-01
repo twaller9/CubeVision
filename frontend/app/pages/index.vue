@@ -1,10 +1,16 @@
 <script setup lang="ts">
 useHead({ title: 'CubeVision' })
+const { connect } = useConversation()
+onMounted(connect)
 </script>
 
 <template>
   <div class="page">
-    <AppHeader />
+    <AppHeader>
+      <template #actions>
+        <MicButton />
+      </template>
+    </AppHeader>
     <ShapeLayout />
   </div>
 </template>
