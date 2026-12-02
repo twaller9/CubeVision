@@ -14,7 +14,7 @@ watch(() => transcript.value.length, async () => {
     <ol ref="list" aria-live="polite">
       <li v-if="!transcript.length" class="empty">Turn on the mic and say something.</li>
       <li v-for="u in transcript" :key="u.id" :class="u.role">
-        <span class="who">{{ u.role === 'user' ? 'You' : 'Agent' }}</span>
+        <span class="who">{{ u.role === 'user' ? 'You' : 'Erno' }}</span>
         <p>{{ u.text }}</p>
       </li>
       <li v-if="listen === 'speech' || listen === 'processing'" class="user pending">
