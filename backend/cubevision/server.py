@@ -27,7 +27,7 @@ import random
 from pathlib import Path
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from .assemble import FaceObservation, observation_of
@@ -105,6 +105,12 @@ def _parse_faces(faces: list[dict]) -> list[FaceObservation]:
     return out
 
 
+def _reset_vision():
+    """Clear per-session vision state (e.g. colour calibration) if the plug-in keeps any."""
+    if hasattr(vision, "reset"):
+        vision.reset()
+
+
 async def handle_frame(sid: str, jpeg: bytes):
     """Latest-frame-wins: drop frames that arrive while vision is still busy."""
     if hub.busy.get(sid):
@@ -127,6 +133,7 @@ async def handle_command(sid: str, msg: dict) -> list[dict]:
         return [{"type": "welcome", "say": "Connected. Show me your cube, one side at a time.",
                  "snapshot": sess.snapshot()}]
     if t == "reset":
+        _reset_vision()
         return sess.reset()
     if t == "config":
         if msg.get("level") in ("full", "2look"):
@@ -209,6 +216,7 @@ async def post_frame(session: str, request: Request):
 
 @app.post("/api/{session}/reset")
 async def post_reset(session: str):
+    _reset_vision()
     await hub.emit(session, hub.session(session).reset())
     return hub.session(session).snapshot()
 
@@ -218,6 +226,16 @@ async def post_state(session: str, body: StateIn):
     events = await handle_command(session, {"type": "load_state", "state": body.state})
     await hub.emit(session, events)
     return {"events": events}
+
+
+@app.get("/api/vision/debug.jpg")
+async def vision_debug():
+    """Last frame the vision plug-in processed, with its detections drawn on it."""
+    fn = getattr(vision, "debug_jpeg", None)
+    jpg = fn() if fn else None
+    if not jpg:
+        return Response(status_code=204)
+    return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/{session}")

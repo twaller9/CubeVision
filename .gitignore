@@ -4,3 +4,6 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 dist/
+
+# vision weights / data
+backend/models/

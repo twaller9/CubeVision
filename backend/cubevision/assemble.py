@@ -11,6 +11,7 @@ Observation JSON accepted by `FaceObservation.from_dict`:
 
     {"grid": [["W","W","R"],["G","W","W"],["B","O","W"]],   # required (or "stickers")
      "up": "G",                       # optional: centre colour of the face above it in the image
+     "neighbors": {"top": "G", "right": "R", "bottom": None, "left": None},  # optional, generalises "up"
      "confidence": [[0.9, ...], ...]}  # optional, same shape as grid
 
 or the sticker-list form:
@@ -46,6 +47,7 @@ class FaceObservation:
     grid: Grid
     up: str | None = None
     confidence: list[list[float]] | None = None
+    neighbors: dict[str, str | None] | None = None   # image edge -> centre colour across it
 
     @property
     def center(self) -> str:
@@ -68,7 +70,10 @@ class FaceObservation:
             raise ValueError("grid must be 3x3")
         if grid[1][1] == UNKNOWN:
             raise ValueError("centre sticker colour is required to identify the face")
-        return cls(grid=grid, up=(d.get("up") or None) and d["up"].upper(), confidence=conf)
+        nb = d.get("neighbors") or None
+        if nb:
+            nb = {k: (v.upper() if v else None) for k, v in nb.items() if k in EDGE_KEYS}
+        return cls(grid=grid, up=(d.get("up") or None) and d["up"].upper(), confidence=conf, neighbors=nb)
 
 
 # direction (0=top,1=right,2=bottom,3=left of the canonical net grid) -> neighbour face
@@ -83,6 +88,7 @@ def _neighbours(face: str) -> list[str]:
 
 
 NEIGHBOURS = {f: _neighbours(f) for f in FACES}
+EDGE_KEYS = ("top", "right", "bottom", "left")
 
 
 @dataclass
@@ -152,11 +158,21 @@ class ScanBuffer:
                 if g[r][c] != UNKNOWN:
                     fv.votes[r][c][g[r][c]] += conf[r][c] if conf else 1.0
         fv.n += 1
-        if obs.up and obs.up in self.face_of_colour:
-            face = self.face_of_colour[col]
-            up_face = self.face_of_colour[obs.up]
-            if up_face in NEIGHBOURS[face]:
-                k_abs = NEIGHBOURS[face].index(up_face)        # rotation of the raw obs into the net
+        # Absolute rotation of the raw obs into the net, from any known neighbour: the
+        # face across image edge d is canonical neighbour (k_abs + d) % 4.
+        hints = dict(obs.neighbors or {})
+        if obs.up and not hints.get("top"):
+            hints["top"] = obs.up
+        face = self.face_of_colour[col]
+        ks = Counter()
+        for d, key in enumerate(EDGE_KEYS):
+            nb = hints.get(key)
+            nb_face = self.face_of_colour.get(nb) if nb else None
+            if nb_face in NEIGHBOURS[face]:
+                ks[(NEIGHBOURS[face].index(nb_face) - d) % 4] += 1
+        if ks:
+            k_abs, n = ks.most_common(1)[0]
+            if n == sum(ks.values()):                          # ignore self-contradicting hints
                 fv.abs_rot_votes[(k_abs - k_align) % 4] += 1
 
     def assemble(self) -> AssemblyResult:
@@ -262,7 +278,8 @@ def _search_rotations(grids, options, face_of_colour) -> list[str]:
 
 
 # ---------------------------------------------------------------- simulation
-def observation_of(state: str, face: str, k_image: int = 0, with_up: bool = False) -> dict:
+def observation_of(state: str, face: str, k_image: int = 0, with_up: bool = False,
+                   with_neighbors: bool = False) -> dict:
     """Synthesize what a vision model would report for one face of `state`
     seen rotated k_image quarter-turns (useful for tests and the simulator)."""
     o = FACES.index(face) * 9
@@ -273,5 +290,8 @@ def observation_of(state: str, face: str, k_image: int = 0, with_up: bool = Fals
     if with_up:
         up_face = NEIGHBOURS[face][k_image % 4]
         d["up"] = state[FACES.index(up_face) * 9 + 4]
+    if with_neighbors:
+        d["neighbors"] = {key: state[FACES.index(NEIGHBOURS[face][(k_image + i) % 4]) * 9 + 4]
+                          for i, key in enumerate(EDGE_KEYS)}
     return d
 

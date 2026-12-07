@@ -21,6 +21,7 @@ Look at a Rubik's cube through Meta Ray-Ban glasses and get CFOP coaching in you
 | `backend/cubevision/solver/` | CFOP: optimal cross, F2L search (picks the easiest pair next), all 57 OLL and 21 PLL, and a 2-look beginner mode. |
 | `backend/cubevision/tracker.py` | Live session: scanning → solving → solved. Follows the user's turns from what the camera sees. If the user makes a wrong move, it re-plans. |
 | `backend/cubevision/plugins.py` | **Plug-in points for the vision model and speech-to-speech.** |
+| `backend/cubevision/vision/` | Vision model: dataset conversion, training, inference plug-in, evaluation. |
 | `backend/cubevision/server.py` | FastAPI app: device WebSocket, REST test API, simulator, dashboard at `/`. |
 | `mobile/` | Expo (React Native) Android relay app. The Meta Wearables Device Access Toolkit 1.0.1 is wrapped in a local Kotlin module in `mobile/modules/cube-glasses`. |
 
@@ -57,6 +58,22 @@ Write a class with a `detect(jpeg: bytes) -> list[dict]` method. It returns one 
 - The model **does not have to know the face's rotation.** The assembler tries every rotation and keeps the ones where every corner and edge is a real piece. On random scrambles this finds the right cube 99% of the time. Otherwise it reports "ambiguous" and asks to see two faces at once. It never silently picks a wrong cube.
 - `up` is optional. It's the centre colour of the neighbouring face that appears above this face in the image, when both are visible. When given, it settles the rotation.
 - `confidence` is optional. It weights the vote across frames, so a misread sticker in one frame gets outvoted.
+- `neighbors` is optional and generalises `up`: `{"top": "G", "right": "R", "bottom": null, "left": null}` gives the centre colour of the face across each image edge of the grid. Any one of them settles the rotation.
+- `center_inferred` and `quad` (image corners) are optional extras the built-in model emits. The backend ignores them.
+
+### Built-in vision model
+
+`backend/cubevision/vision/` implements this contract. YOLO finds the cube, YOLO-pose finds each face's 4×4 sticker grid, a homography flattens each face, a small CNN classifies each sticker (6 colours or occluded), and colour-scheme rules fix the face identity, the rotation and red/orange mix-ups.
+
+```bash
+cd backend
+.venv/bin/pip install -r requirements-vision.txt     # plus torch for your platform
+# weights: backend/models/{det,pose,colour}.pt (or set CUBEVISION_MODELS=<dir>)
+CUBEVISION_VISION=cubevision.vision.plugin:CubeVisionPlugin .venv/bin/uvicorn cubevision.server:app --port 8000
+.venv/bin/python scripts/replay_video.py clip.mp4 --out ../reports/replay --video-out   # offline replay
+```
+
+The dashboard shows the last processed frame with its detections. Training and evaluation are covered in `backend/VISION_TRAINING.md`.
 - A sticker-list form also works: `{"center":"W","stickers":[{"row":0,"col":0,"color":"W","conf":0.9}, …]}`.
 - The default colour scheme is Western: white opposite yellow, green opposite blue, red opposite orange. To change it, edit `DEFAULT_SCHEME` in `solver/cfop.py`.
 

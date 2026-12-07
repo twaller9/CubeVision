@@ -75,6 +75,10 @@
     </section>
   </div>
   <div style="display:grid; gap:16px; min-width:0; align-content:start">
+    <section id="visionCard" hidden>
+      <h2>Vision (last frame)</h2>
+      <img id="visionImg" alt="last processed camera frame with detected faces" style="max-width:100%; max-height:420px; display:block; margin:auto">
+    </section>
     <section>
       <h2>Solution</h2>
       <div id="orient" class="muted"></div>
@@ -157,6 +161,17 @@ function render(s) {
 }
 function esc(t) { return String(t).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c])); }
 connect();
+// Poll the vision plug-in's debug overlay (only shown when a real vision model is loaded).
+setInterval(async () => {
+  try {
+    const r = await fetch('/api/vision/debug.jpg', {cache: 'no-store'});
+    if (r.status !== 200) return;
+    const url = URL.createObjectURL(await r.blob());
+    const img = $('visionImg'), old = img.src;
+    img.src = url; $('visionCard').hidden = false;
+    if (old.startsWith('blob:')) URL.revokeObjectURL(old);
+  } catch (e) {}
+}, 700);
 </script>
 </body>
 </html>
