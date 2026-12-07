@@ -43,6 +43,7 @@ export function useConversation() {
   const transcript = useState<Utterance[]>('conv-transcript', () => [])
   const error = useState<string | null>('conv-error', () => null)
   const { speaking, text: agentText } = useAgent()
+  const { snapshot: cubeSnapshot } = useCube()
   const config = useRuntimeConfig()
 
   function backendUrl() {
@@ -82,7 +83,8 @@ export function useConversation() {
     list.push(u)
   }
 
-  function onMessage(msg: { events?: Record<string, any>[], conversation?: Utterance[] }) {
+  function onMessage(msg: { events?: Record<string, any>[], conversation?: Utterance[], snapshot?: Record<string, any> }) {
+    if (msg.snapshot) cubeSnapshot.value = msg.snapshot
     if (msg.conversation) transcript.value = msg.conversation
     for (const ev of msg.events ?? []) {
       if (ev.type === 'listening' && micOn.value) listen.value = ev.state

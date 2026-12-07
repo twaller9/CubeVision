@@ -1,5 +1,5 @@
 <script setup lang="ts">
-defineProps<{ variant: 'tall' | 'square' }>()
+defineProps<{ variant: 'tall' | 'square' | 'double' }>()
 </script>
 
 <template>
@@ -20,4 +20,6 @@ defineProps<{ variant: 'tall' | 'square' }>()
 }
 .square { width: var(--sq-w); height: var(--sq-h); }
 .tall { width: var(--tall-w); align-self: stretch; }
+/* two squares tall, filling the slot the two empty placeholders used */
+.double { width: var(--sq-w); height: calc(2 * var(--sq-h) + var(--gap)); }
 </style>

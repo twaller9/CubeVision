@@ -9,11 +9,12 @@ const { speaking } = useAgent()
         <AgentAvatar :speaking="speaking" />
       </RoundedShape>
       <div class="stack">
+        <RoundedShape variant="double">
+          <LiveCube />
+        </RoundedShape>
         <RoundedShape variant="square">
           <ConversationTranscript />
         </RoundedShape>
-        <RoundedShape variant="square" />
-        <RoundedShape variant="square" />
       </div>
     </div>
   </main>

@@ -28,6 +28,7 @@ import random
 from pathlib import Path
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -43,6 +44,8 @@ log = logging.getLogger("cubevision")
 logging.basicConfig(level=logging.INFO)
 
 app = FastAPI(title="CubeVision")
+# The Nuxt web app (frontend/, port 3000) calls the REST API from another origin.
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 vision = load_vision()
 speech = load_speech()
 
