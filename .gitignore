@@ -7,3 +7,19 @@ dist/
 
 # vision weights / data
 backend/models/
+
+# Android / Gradle build output (regenerated on every build)
+**/android/build/
+**/android/.cxx/
+**/android/.gradle/
+.gradle/
+.kotlin/
+*.apk
+*.aab
+
+# Expo / iOS generated files
+.expo/
+**/ios/Pods/
+
+# Runtime data (conversation logs)
+backend/data/

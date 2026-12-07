@@ -18,7 +18,16 @@ SPEECH  (speech-to-speech)
         def context(self, session_id: str, snapshot: dict) -> None
             # receives the current cube/coaching state so the voice agent can answer
             # questions like "why that move?"
+        def attach(self, emit) -> None
+            # receives `await emit(session_id, events)` so the plug-in can push events
+            # at any time (e.g. a transcript that arrives after VAD closes an utterance)
+        async def control(self, session_id: str, msg: dict) -> None
+            # {"type": "pause" | "resume" | "reset"} for the listening stream
+        audio_format = "wav"
+            # format of the bytes speak() returns (default "mp3")
     Point the server at it with  CUBEVISION_SPEECH=package.module:ClassName
+    Ready-made one backed by the speech service in speech/ (Parakeet + Kokoro):
+        CUBEVISION_SPEECH=cubevision.remote_speech:RemoteSpeech
 """
 from __future__ import annotations
 

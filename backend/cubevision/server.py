@@ -13,6 +13,7 @@ Device WebSocket protocol  (/ws/device?session=default)
         {"type": "config", "level": "full"|"2look", "cross_color": "W"}
         {"type": "observations", "faces": [...]}       # bypass vision (testing)
         {"type": "load_state", "state": "<54 colour chars>"}
+        {"type": "clear_conversation"}
   server -> phone, text JSON events, e.g.
         {"type": "step", "say": "...", "step": {...}, "audio_b64": "...", "audio_format": "mp3"}
         The phone plays audio_b64 if present, otherwise speaks "say" with on-device TTS.
@@ -27,10 +28,12 @@ import random
 from pathlib import Path
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from .assemble import FaceObservation, observation_of
+from .conversation import store as conversation
 from .cube import FACES, FACE_TURNS, SOLVED, apply, centers
 from .pieces import validate
 from .plugins import load_speech, load_vision
@@ -41,6 +44,8 @@ log = logging.getLogger("cubevision")
 logging.basicConfig(level=logging.INFO)
 
 app = FastAPI(title="CubeVision")
+# The Nuxt web app (frontend/, port 3000) calls the REST API from another origin.
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 vision = load_vision()
 speech = load_speech()
 
@@ -52,6 +57,7 @@ class Hub:
         self.sessions: dict[str, Session] = {}
         self.devices: dict[str, set[WebSocket]] = {}
         self.viewers: dict[str, set[WebSocket]] = {}
+        self.audio_viewers: set[WebSocket] = set()  # viewers that play agent speech
         self.busy: dict[str, bool] = {}
 
     def session(self, sid: str) -> Session:
@@ -63,6 +69,7 @@ class Hub:
         if not events:
             return
         sess = self.session(sid)
+        conversation.record_events(sid, events)
         speech.context(sid, sess.snapshot())
         for ev in events:
             if ev.get("say"):
@@ -73,7 +80,7 @@ class Hub:
                     audio = None
                 if audio:
                     ev["audio_b64"] = base64.b64encode(audio).decode()
-                    ev.setdefault("audio_format", "mp3")
+                    ev.setdefault("audio_format", getattr(speech, "audio_format", "mp3"))
         for ws in list(self.devices.get(sid, ())):
             try:
                 for ev in events:
@@ -85,14 +92,17 @@ class Hub:
     async def update_viewers(self, sid: str, events: list[dict]):
         snap = self.session(sid).snapshot()
         msg = {"events": [{k: v for k, v in e.items() if k != "audio_b64"} for e in events], "snapshot": snap}
+        with_audio = {"events": events, "snapshot": snap}
         for ws in list(self.viewers.get(sid, ())):
             try:
-                await ws.send_json(msg)
+                await ws.send_json(with_audio if ws in self.audio_viewers else msg)
             except Exception:
                 self.viewers[sid].discard(ws)
 
 
 hub = Hub()
+if hasattr(speech, "attach"):
+    speech.attach(hub.emit)  # lets the speech plug-in push transcripts/replies
 
 
 def _parse_faces(faces: list[dict]) -> list[FaceObservation]:
@@ -145,6 +155,9 @@ async def handle_command(sid: str, msg: dict) -> list[dict]:
         return sess.on_frame(_parse_faces(msg.get("faces", [])))
     if t == "load_state":
         return sess.load_state(msg["state"].upper())
+    if t == "clear_conversation":
+        conversation.clear(sid)
+        return [{"type": "conversation_cleared"}]
     return [{"type": "warning", "message": f"unknown message type {t!r}"}]
 
 
@@ -175,18 +188,37 @@ async def ws_device(ws: WebSocket, session: str = "default"):
 
 
 @app.websocket("/ws/viewer")
-async def ws_viewer(ws: WebSocket, session: str = "default"):
+async def ws_viewer(ws: WebSocket, session: str = "default", audio: bool = False):
+    """Dashboard / web app. With ?audio=1 the viewer also gets `audio_b64` to play, and
+    may stream its own mic up as binary 0x02 + PCM16 mono 16 kHz (same as the phone).
+    Text {"type": "listen", "action": "pause"|"resume"|"reset"} controls the VAD stream."""
     await ws.accept()
     hub.viewers.setdefault(session, set()).add(ws)
-    await ws.send_json({"events": [], "snapshot": hub.session(session).snapshot()})
+    if audio:
+        hub.audio_viewers.add(ws)
+    await ws.send_json({"events": [], "snapshot": hub.session(session).snapshot(),
+                        "conversation": conversation.history(session)})
     try:
         while True:
-            msg = await ws.receive_json()
-            await hub.emit(session, await handle_command(session, msg))
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            if msg.get("bytes"):
+                data: bytes = msg["bytes"]
+                if data[0] == AUDIO:
+                    await hub.emit(session, await speech.on_audio(session, data[1:]) or [])
+            elif msg.get("text"):
+                cmd = json.loads(msg["text"])
+                if cmd.get("type") == "listen":
+                    if hasattr(speech, "control"):
+                        await speech.control(session, {"type": cmd.get("action")})
+                    continue
+                await hub.emit(session, await handle_command(session, cmd))
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
         hub.viewers.get(session, set()).discard(ws)
+        hub.audio_viewers.discard(ws)
 
 
 # ------------------------------------------------------------------ REST (testing)
@@ -238,6 +270,17 @@ async def vision_debug():
     return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/{session}/conversation")
+async def get_conversation(session: str):
+    return conversation.history(session)
+
+
+@app.delete("/api/{session}/conversation")
+async def delete_conversation(session: str):
+    await hub.emit(session, await handle_command(session, {"type": "clear_conversation"}))
+    return {"ok": True}
+
+
 @app.get("/api/{session}")
 async def get_session(session: str):
     return hub.session(session).snapshot()
@@ -260,7 +303,7 @@ SIM: dict[str, str] = {}
 
 
 class SimIn(BaseModel):
-    action: str                 # scramble | next_move | wrong_move | show_all
+    action: str                 # live_scan | scramble | next_move | wrong_move | show_all
     moves: str | None = None
 
 
@@ -278,10 +321,46 @@ def _sim_views(sid: str, faces=None) -> list[dict]:
     return [observation_of(st, f, random.randrange(4)) for f in (faces or FACES)]
 
 
+LIVE_SCANS: dict[str, asyncio.Task] = {}
+
+
+async def _live_scan(session: str, scramble: str, delay: float):
+    """Feed the scan the way a vision model would: a few stickers per frame,
+    face by face, with a short pause between frames."""
+    sess = hub.session(session)
+    SIM[session] = "".join(DEFAULT_SCHEME[c] for c in apply(SOLVED, scramble))
+    await hub.emit(session, [{"type": "sim", "scramble": scramble}] + sess.reset())
+    rng = random.Random()
+    for face in rng.sample(FACES, 6):
+        k = rng.randrange(4)  # the camera sees each face at some random rotation
+        view = observation_of(SIM[session], face, k, with_up=True)
+        cells = [(r, c) for r in range(3) for c in range(3) if (r, c) != (1, 1)]
+        rng.shuffle(cells)
+        seen = {(1, 1)}
+        for i in range(0, len(cells), 2):
+            seen.update(cells[i:i + 2])
+            grid = [[view["grid"][r][c] if (r, c) in seen else None for c in range(3)] for r in range(3)]
+            events = sess.on_frame(_parse_faces([{"grid": grid, "up": view["up"]}]))
+            if events:
+                await hub.emit(session, events)
+            else:
+                await hub.update_viewers(session, [])
+            if sess.phase != "scanning":
+                return
+            await asyncio.sleep(delay)
+
+
 @app.post("/api/{session}/simulate")
 async def simulate(session: str, body: SimIn):
     sess = hub.session(session)
     events: list[dict] = []
+    if body.action == "live_scan":
+        old = LIVE_SCANS.pop(session, None)
+        if old and not old.done():
+            old.cancel()
+        scr = body.moves or " ".join(random.choice(FACE_TURNS) for _ in range(20))
+        LIVE_SCANS[session] = asyncio.create_task(_live_scan(session, scr, delay=0.3))
+        return {"events": [{"type": "sim", "scramble": scr, "live": True}], "snapshot": sess.snapshot()}
     if body.action == "scramble":
         scr = body.moves or " ".join(random.choice(FACE_TURNS) for _ in range(20))
         SIM[session] = "".join(DEFAULT_SCHEME[c] for c in apply(SOLVED, scr))
