@@ -42,7 +42,7 @@ watch(() => props.ctx?.stage, () => { showMore.value = false })
 
 <style scoped>
 .why {
-  width: 300px; box-sizing: border-box;
+  width: clamp(240px, 24vw, 320px); box-sizing: border-box;
   border: 1px solid var(--header-border); border-radius: 14px;
   background: rgba(22, 22, 24, 0.82);
   -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px);

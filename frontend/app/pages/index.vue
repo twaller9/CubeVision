@@ -20,6 +20,7 @@ const next = computed(() => (phase.value === 'solving' ? snapshot.value?.next ??
 const moveCtx = computed(() => (gateDone.value ? explainMove(snapshot.value as Parameters<typeof explainMove>[0]) : null))
 const whyOpen = ref(false)
 const whyEl = ref<{ $el?: HTMLElement }>()
+const feedEl = ref<{ $el?: HTMLElement }>()
 const voiceState = computed<VoiceState>(() => liveVoice.value ?? snapshot.value?.voice?.state ?? 'idle')
 
 // ------------------------------------------------------------------ transient UI from events
@@ -302,6 +303,9 @@ function measure() {
       if (wide.value && whyOpen.value) left = wr.right + 16
       else if (!wide.value && !whyOpen.value) topWhy = Math.max(top, wr.bottom + 12)
     }
+    // wide screens: the open "Live vision" panel takes the right side
+    const fr = feedEl.value?.$el?.getBoundingClientRect?.()
+    if (wide.value && showCamera.value && fr?.width && !solvedShown.value) right = Math.max(right, W - fr.left + 16)
     frame.value = { top: topWhy, right, bottom, left }
   })
 }
@@ -322,7 +326,16 @@ watch(solvedShown, (on) => {
   else measure()
 })
 watch(wide, measure) // after the card has swapped in
-watch([whyOpen, () => !!moveCtx.value], () => nextTick(measure))
+watch([whyOpen, () => !!moveCtx.value, showCamera, gateDone], () => nextTick(measure))
+// Side panels (left "Why", right "Live vision") are clamp(240px, 24vw, 320px) wide. If both open
+// would leave the cube less than 400px in the middle, opening one closes the other.
+function bothDontFit() {
+  const W = window.innerWidth
+  const panel = Math.min(320, Math.max(240, W * 0.24))
+  return W - 2 * (24 + panel + 16) < 400
+}
+watch(whyOpen, (on) => { if (on && showCamera.value && bothDontFit()) showCamera.value = false })
+watch(showCamera, (on) => { if (on && whyOpen.value && moveCtx.value && bothDontFit()) whyOpen.value = false })
 
 // close the status list on outside click
 const statusEl = ref<HTMLElement>()
@@ -400,12 +413,12 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocDown))
     </nav>
 
     <Transition name="fade">
-      <p v-if="soundPaused && !showCamera && !stepToast" key="sound" class="hint">{{ pausedHint }}</p>
-      <p v-else-if="micProblem && !showCamera && !stepToast" key="mic" class="hint">{{ micProblem }}</p>
-      <p v-else-if="glassesHint && !showCamera && !stepToast" key="glasses" class="hint">Glasses not connected</p>
+      <p v-if="soundPaused && !stepToast" key="sound" class="hint">{{ pausedHint }}</p>
+      <p v-else-if="micProblem && !stepToast" key="mic" class="hint">{{ micProblem }}</p>
+      <p v-else-if="glassesHint && !stepToast" key="glasses" class="hint">Glasses not connected</p>
     </Transition>
     <MoveContext v-if="phase === 'solving'" ref="whyEl" v-model:open="whyOpen" class="why-pos" :ctx="moveCtx" />
-    <CameraPip v-if="showCamera" class="pip" @close="showCamera = false" />
+    <VisionFeed v-if="wide && gateDone" ref="feedEl" v-model:open="showCamera" class="feed-pos" />
     <Transition name="drawer">
       <ConversationDrawer v-if="showHistory" @close="showHistory = false" />
     </Transition>
@@ -527,8 +540,9 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocDown))
 }
 .icon.sm { width: 30px; height: 30px; border-radius: 8px; }
 .icon.sm svg { width: 18px; height: 18px; }
-.pip { position: absolute; left: var(--pad); bottom: var(--pad); z-index: 7; }
 .why-pos { position: absolute; left: var(--pad); top: calc(var(--pad) + 92px); z-index: 6; }
+.feed-pos { position: absolute; right: var(--pad); top: calc(var(--pad) + 92px); z-index: 6; }
+.solved .feed-pos { display: none; } /* the solved card uses the right side */
 @media (max-width: 760px) { .why-pos { left: var(--pad); right: var(--pad); top: calc(var(--pad) + 126px); width: auto; } }
 
 /* ------------------------------------------------ step toast */
