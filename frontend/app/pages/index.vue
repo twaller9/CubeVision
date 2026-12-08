@@ -12,6 +12,7 @@ const autoSolve = useState('auto-solve', () => false)
 const showCamera = useState('show-camera', () => false)
 const showHistory = useState('show-history', () => false)
 const settingsOpen = ref(false)
+const statusOpen = ref(false)
 
 const phase = computed(() => snapshot.value?.phase ?? 'scanning')
 const next = computed(() => (phase.value === 'solving' ? snapshot.value?.next ?? null : null))
@@ -104,15 +105,46 @@ const mainLine = computed(() => {
   return coach.value?.text || s.caption || (s.phase === 'scanning' ? 'Hold your cube up and turn it slowly.' : '')
 })
 
+// ------------------------------------------------------------------ scan checklist
+// The coach only speaks now and then while scanning; this keeps the next step on screen.
+const SIDE_ORDER = ['W', 'Y', 'G', 'B', 'R', 'O']
+const SIDE_NAMES: Record<string, string> = { W: 'white', Y: 'yellow', R: 'red', O: 'orange', G: 'green', B: 'blue' }
+const scanGuide = computed(() => {
+  const s = snapshot.value
+  if (!s || s.phase !== 'scanning' || !gateDone.value) return null
+  const state = s.display_state ?? ''
+  const missing = s.missing ?? []
+  const faces = SIDE_ORDER.map((c) => {
+    if (missing.includes(c)) return { c, n: 0 }
+    const fi = [0, 1, 2, 3, 4, 5].find(i => state[i * 9 + 4] === c)
+    const n = fi === undefined ? 0 : [...state.slice(fi * 9, fi * 9 + 9)].filter(ch => ch !== '?').length
+    return { c, n }
+  })
+  const known = faces.reduce((a, f) => a + f.n, 0)
+  let next = ''
+  if (known && missing.length) next = `Next: show me the ${SIDE_NAMES[missing[0]!] ?? missing[0]} side`
+  else if (known) {
+    const low = faces.filter(f => f.n < 9).sort((a, b) => a.n - b.n)[0]
+    if (low) next = `Almost there: hold the ${SIDE_NAMES[low.c]} side steady for a second`
+  }
+  return { faces, next }
+})
+
 // ------------------------------------------------------------------ status
 const clients = computed(() => snapshot.value?.clients ?? {})
 // the web mic only captures while the AudioContext runs (after a reload it waits for a click)
 const micOn = computed(() => !voice.muted.value && (voice.micSourceSetting.value === 'web' ? micLive.value && voice.audioRunning.value : !!clients.value.device_mic))
 const soundPaused = computed(() => gateDone.value && !voice.audioRunning.value
   && (voice.voiceOutput.value === 'web' || voice.webMicWanted.value))
-const pausedHint = computed(() => voice.voiceOutput.value === 'web'
-  ? (voice.webMicWanted.value ? "Click anywhere to turn the coach's voice and the mic on" : "Click anywhere to turn the coach's voice on")
-  : 'Click anywhere to turn the mic on')
+// "Tap" on touch screens, "Click" with a mouse
+const touch = ref(false)
+onMounted(() => { touch.value = matchMedia('(pointer: coarse)').matches })
+const pausedHint = computed(() => {
+  const verb = touch.value ? 'Tap' : 'Click'
+  return voice.voiceOutput.value === 'web'
+    ? (voice.webMicWanted.value ? `${verb} anywhere to turn the coach's voice and the mic on` : `${verb} anywhere to turn the coach's voice on`)
+    : `${verb} anywhere to turn the mic on`
+})
 const micProblem = computed(() => gateDone.value && voice.webMicWanted.value && voice.micError.value
   ? `Mic unavailable: ${voice.micError.value}` : '')
 const glassesHint = computed(() => connected.value && !mock.value && snapshot.value && !clients.value.device)
@@ -206,7 +238,7 @@ function onKey(e: KeyboardEvent) {
   if (e.key === ' ' || e.key === 'ArrowRight') { e.preventDefault(); command('next') }
   else if (e.key === 'ArrowLeft') { e.preventDefault(); command('back') }
   else if (e.key === 'r' || e.key === 'R') command('repeat')
-  else if (e.key === 'Escape') showHistory.value = false
+  else if (e.key === 'Escape') { statusOpen.value = false; showHistory.value = false }
 }
 onMounted(() => window.addEventListener('keydown', onKey))
 onBeforeUnmount(() => {
@@ -277,6 +309,14 @@ watch(solvedShown, (on) => {
   else measure()
 })
 watch(wide, measure) // after the card has swapped in
+
+// close the status list on outside click
+const statusEl = ref<HTMLElement>()
+function onDocDown(e: PointerEvent) {
+  if (statusOpen.value && statusEl.value && !statusEl.value.contains(e.target as Node)) statusOpen.value = false
+}
+onMounted(() => document.addEventListener('pointerdown', onDocDown))
+onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocDown))
 </script>
 
 <template>
@@ -289,16 +329,25 @@ watch(wide, measure) // after the card has swapped in
         <span class="word">CubeVision</span>
       </div>
       <PhaseRail class="rail" :snap="snapshot" />
-      <div class="right">
-        <ul class="status" aria-label="Status">
-          <li v-for="s in statusItems" :key="s.key" :class="{ on: s.on, alarm: s.alarm }" :title="s.label" :aria-label="s.label">
+      <div ref="statusEl" class="right">
+        <button type="button" class="status-btn" :aria-expanded="statusOpen" aria-label="Connection status" @click="statusOpen = !statusOpen">
+        <ul class="status">
+          <li v-for="s in statusItems" :key="s.key" :class="{ on: s.on, alarm: s.alarm }" :title="s.label">
             <svg v-if="s.key === 'link'" viewBox="0 0 16 16"><circle cx="8" cy="8" r="3" /></svg>
             <svg v-else-if="s.key === 'glasses'" viewBox="0 0 16 16"><circle cx="4.5" cy="9" r="2.6" /><circle cx="11.5" cy="9" r="2.6" /><path d="M7.1 8.6c.6-.5 1.2-.5 1.8 0M1.9 8.4 1 6.2M14.1 8.4 15 6.2" /></svg>
             <svg v-else-if="s.key === 'camera'" viewBox="0 0 16 16"><rect x="1.5" y="4" width="9" height="8" rx="2" /><path d="m10.5 7 4-2v6l-4-2" /></svg>
             <svg v-else viewBox="0 0 16 16"><rect x="5.5" y="1.5" width="5" height="8.5" rx="2.5" /><path d="M3 8a5 5 0 0 0 10 0M8 13v2" /></svg>
           </li>
         </ul>
-        <button type="button" class="icon" :class="{ open: settingsOpen }" aria-label="Settings" aria-haspopup="dialog" :aria-expanded="settingsOpen" @click="settingsOpen = true">
+        </button>
+        <Transition name="pop">
+          <ul v-if="statusOpen" class="status-list" role="status">
+            <li v-for="s in statusItems" :key="s.key" :class="{ on: s.on, alarm: s.alarm }">
+              <i aria-hidden="true" />{{ s.label }}
+            </li>
+          </ul>
+        </Transition>
+                <button type="button" class="icon" :class="{ open: settingsOpen }" aria-label="Settings" aria-haspopup="dialog" :aria-expanded="settingsOpen" @click="statusOpen = false; settingsOpen = true">
           <svg viewBox="0 0 20 20"><path d="M3 6h8M15 6h2M3 14h2M9 14h8" /><circle cx="13" cy="6" r="2" /><circle cx="7" cy="14" r="2" /></svg>
         </button>
       </div>
@@ -319,6 +368,7 @@ watch(wide, measure) // after the card has swapped in
         <CoachCaption
           v-else key="caption"
           :main="mainLine" :move="next" :aside="aside" :user="userLine" :voice="voiceState" :alert="alert"
+          :scan="scanGuide"
         />
       </Transition>
     </footer>
@@ -421,6 +471,23 @@ watch(wide, measure) // after the card has swapped in
 }
 .icon:hover, .icon.open { color: var(--text); background: rgba(255, 255, 255, 0.06); }
 .icon svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.status-btn {
+  display: flex; align-items: center; height: 32px; padding: 0 8px; margin: 0 -8px 0 0;
+  border: 0; border-radius: 9px; background: transparent; cursor: pointer;
+  transition: background-color 0.2s;
+}
+.status-btn:hover, .status-btn[aria-expanded="true"] { background: rgba(255, 255, 255, 0.06); }
+.status-list {
+  position: absolute; top: 42px; right: 46px; z-index: 20; margin: 0; padding: 10px 14px;
+  list-style: none; display: grid; gap: 8px; white-space: nowrap;
+  background: #161618; border: 1px solid var(--header-border); border-radius: 12px;
+  font-size: 13px; color: var(--text-2);
+}
+.status-list li { display: flex; align-items: center; gap: 9px; }
+.status-list i { width: 7px; height: 7px; border-radius: 50%; background: var(--text-3); opacity: 0.6; }
+.status-list li.on i { background: var(--ok); opacity: 1; }
+.status-list li.alarm { color: var(--error); }
+.status-list li.alarm i { background: var(--error); opacity: 1; }
 
 /* ------------------------------------------------ bottom */
 .bottom {
