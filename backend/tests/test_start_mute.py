@@ -32,34 +32,35 @@ def test_start_is_shared_and_idempotent():
 
 
 def test_start_over_websockets_both_directions():
-    c = TestClient(app)
-    with c.websocket_connect("/ws/viewer?session=ss1") as view:
-        assert view.receive_json()["snapshot"]["started"] is False
-        with c.websocket_connect("/ws/device?session=ss1") as dev:
-            dev.send_json({"type": "hello"})
-            assert dev.receive_json()["type"] == "welcome"
-            assert dev.receive_json()["type"] == "settings"
-            # phone presses Start -> the web app sees it
-            dev.send_json({"type": "start"})
-            while True:
-                m = view.receive_json()
-                if {"type": "start"} in m["events"]:
-                    assert m["snapshot"]["started"] is True
-                    break
-            # phone releases the glasses -> not started any more
-            dev.send_json({"type": "stop"})
-            while view.receive_json()["snapshot"]["started"]:
-                pass
-            # web app presses Start -> the phone is told to start
-            view.send_json({"type": "start"})
-            while dev.receive_json() != {"type": "start"}:
-                pass
-        # a phone that connects after the web app started is told right after welcome + settings
-        with c.websocket_connect("/ws/device?session=ss1") as dev2:
-            dev2.send_json({"type": "hello"})
-            assert dev2.receive_json()["type"] == "welcome"
-            assert dev2.receive_json()["type"] == "settings"
-            assert dev2.receive_json() == {"type": "start"}
+    # one shared event loop for every socket (separate loops never see each other's sends)
+    with TestClient(app) as c:
+        with c.websocket_connect("/ws/viewer?session=ss1") as view:
+            assert view.receive_json()["snapshot"]["started"] is False
+            with c.websocket_connect("/ws/device?session=ss1") as dev:
+                dev.send_json({"type": "hello"})
+                assert dev.receive_json()["type"] == "welcome"
+                assert dev.receive_json()["type"] == "settings"
+                # phone presses Start -> the web app sees it
+                dev.send_json({"type": "start"})
+                while True:
+                    m = view.receive_json()
+                    if {"type": "start"} in m["events"]:
+                        assert m["snapshot"]["started"] is True
+                        break
+                # phone releases the glasses -> not started any more
+                dev.send_json({"type": "stop"})
+                while view.receive_json()["snapshot"]["started"]:
+                    pass
+                # web app presses Start -> the phone is told to start
+                view.send_json({"type": "start"})
+                while dev.receive_json() != {"type": "start"}:
+                    pass
+            # a phone that connects after the web app started is told right after welcome + settings
+            with c.websocket_connect("/ws/device?session=ss1") as dev2:
+                dev2.send_json({"type": "hello"})
+                assert dev2.receive_json()["type"] == "welcome"
+                assert dev2.receive_json()["type"] == "settings"
+                assert dev2.receive_json() == {"type": "start"}
 
 
 def test_mic_off_drops_audio_from_both_sides_and_closes_stt():

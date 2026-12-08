@@ -16,6 +16,10 @@ const statusOpen = ref(false)
 
 const phase = computed(() => snapshot.value?.phase ?? 'scanning')
 const next = computed(() => (phase.value === 'solving' ? snapshot.value?.next ?? null : null))
+// "Why this move?" panel (left side while solving)
+const moveCtx = computed(() => (gateDone.value ? explainMove(snapshot.value as Parameters<typeof explainMove>[0]) : null))
+const whyOpen = ref(false)
+const whyEl = ref<{ $el?: HTMLElement }>()
 const voiceState = computed<VoiceState>(() => liveVoice.value ?? snapshot.value?.voice?.state ?? 'idle')
 
 // ------------------------------------------------------------------ transient UI from events
@@ -289,7 +293,16 @@ function measure() {
       else bottom = H - r.top + 18
     }
     if (!solvedShown.value || !cardReady.value) bottom = Math.max(bottom, Math.min(H * 0.24, 200)) // keep a stable floor
-    frame.value = { top, right, bottom, left: 0 }
+    // wide screens: when the "why" panel is open, the cube moves right to make room for it
+    // narrow screens: the cube starts below the collapsed panel (opened, it overlays the cube)
+    let left = 0, topWhy = top
+    const why = whyEl.value?.$el
+    const wr = moveCtx.value && why?.getBoundingClientRect ? why.getBoundingClientRect() : null
+    if (wr?.width) {
+      if (wide.value && whyOpen.value) left = wr.right + 16
+      else if (!wide.value && !whyOpen.value) topWhy = Math.max(top, wr.bottom + 12)
+    }
+    frame.value = { top: topWhy, right, bottom, left }
   })
 }
 let ro: ResizeObserver | undefined
@@ -309,6 +322,7 @@ watch(solvedShown, (on) => {
   else measure()
 })
 watch(wide, measure) // after the card has swapped in
+watch([whyOpen, () => !!moveCtx.value], () => nextTick(measure))
 
 // close the status list on outside click
 const statusEl = ref<HTMLElement>()
@@ -390,6 +404,7 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocDown))
       <p v-else-if="micProblem && !showCamera && !stepToast" key="mic" class="hint">{{ micProblem }}</p>
       <p v-else-if="glassesHint && !showCamera && !stepToast" key="glasses" class="hint">Glasses not connected</p>
     </Transition>
+    <MoveContext v-if="phase === 'solving'" ref="whyEl" v-model:open="whyOpen" class="why-pos" :ctx="moveCtx" />
     <CameraPip v-if="showCamera" class="pip" @close="showCamera = false" />
     <Transition name="drawer">
       <ConversationDrawer v-if="showHistory" @close="showHistory = false" />
@@ -513,6 +528,8 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocDown))
 .icon.sm { width: 30px; height: 30px; border-radius: 8px; }
 .icon.sm svg { width: 18px; height: 18px; }
 .pip { position: absolute; left: var(--pad); bottom: var(--pad); z-index: 7; }
+.why-pos { position: absolute; left: var(--pad); top: calc(var(--pad) + 92px); z-index: 6; }
+@media (max-width: 760px) { .why-pos { left: var(--pad); right: var(--pad); top: calc(var(--pad) + 126px); width: auto; } }
 
 /* ------------------------------------------------ step toast */
 .toast {
@@ -581,7 +598,10 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocDown))
   .hint { left: 0; right: 0; bottom: auto; top: calc(var(--pad) + 96px); justify-content: center; font-size: 12px; }
 }
 @media (max-width: 640px) {
-  .controls { display: none; }
+  /* phones: Back / Repeat / Next centred under the instruction, with touch-sized buttons */
+  .controls { left: 50%; right: auto; transform: translateX(-50%); bottom: max(var(--pad), env(safe-area-inset-bottom)); gap: 6px; }
+  .controls .icon { width: 52px; height: 40px; }
+  .app.solving .bottom { padding-bottom: calc(max(var(--pad), env(safe-area-inset-bottom)) + 60px); }
   .status { gap: 8px; }
   .status li, .status svg { width: 14px; height: 14px; }
 }

@@ -41,20 +41,23 @@ def test_device_reconnect_old_socket_clears_mic_state():
     from fastapi.testclient import TestClient
     from cubevision.server import app, hub
 
-    c = TestClient(app)
-    sid = "sm-mic"
-    d1 = c.websocket_connect(f"/ws/device?session={sid}").__enter__()
-    with c.websocket_connect(f"/ws/device?session={sid}") as d2:
-        d2.send_json({"type": "mic", "on": True})
-        d2.send_json({"type": "hello"})
-        assert d2.receive_json()["type"] == "welcome"         # mic message processed
-        d1.close()                                            # the stale socket finally dies
-        for _ in range(100):
-            if len(hub.devices.get(sid, ())) == 1:
-                break
-            time.sleep(0.02)
-        time.sleep(0.1)
-        assert hub.mic_on.get(sid) is True, "device mic shown as off although the live device streams"
+    # one shared event loop for every socket (separate loops never see each other's sends)
+    with TestClient(app) as c:
+        sid = "sm-mic"
+        d1 = c.websocket_connect(f"/ws/device?session={sid}").__enter__()
+        with c.websocket_connect(f"/ws/device?session={sid}") as d2:
+            d2.send_json({"type": "mic", "on": True})
+            d2.send_json({"type": "hello"})
+            assert d2.receive_json()["type"] == "welcome"         # mic message processed
+            # the stale socket finally dies (__exit__ = close() + end its portal task, else the
+            # shared portal can never shut down when the client exits)
+            d1.__exit__(None, None, None)
+            for _ in range(100):
+                if len(hub.devices.get(sid, ())) == 1:
+                    break
+                time.sleep(0.02)
+            time.sleep(0.1)
+            assert hub.mic_on.get(sid) is True, "device mic shown as off although the live device streams"
 
 
 def test_voice_start_over_does_not_reset_vision():

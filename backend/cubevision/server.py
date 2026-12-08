@@ -118,7 +118,7 @@ class Hub:
         self.mic_on: dict[str, bool] = {}
         self.last_device_audio: dict[str, float] = {}
         self.stt: dict[str, ElevenSTT] = {}
-        self.locks: dict[str, asyncio.Lock] = {}
+        self.locks: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
         self.last_clients: dict[str, dict] = {}
         self.audio_viewer: dict[str, WebSocket] = {}
         self.stats: dict[str, FrameStats] = {}
@@ -253,7 +253,7 @@ class Hub:
             msg_noaudio = {"events": strip, "snapshot": snap}
         else:
             msg_noaudio = msg
-        lock = self.locks.setdefault(sid, asyncio.Lock())
+        lock = self._lock(sid)
         async with lock:
             # Concurrent, each bounded: a half-open socket (phone dropped off Wi-Fi) is closed
             # and dropped after SEND_TIMEOUT instead of freezing viewers, speech and frames (SM-12).
@@ -264,6 +264,16 @@ class Hub:
                      for ws in list(self.viewers.get(sid, ()))]
             if jobs:
                 await asyncio.gather(*jobs)
+
+    def _lock(self, sid: str) -> asyncio.Lock:
+        """Per-session send lock. An asyncio.Lock belongs to one event loop, so make a fresh
+        one if the loop changed (each test client runs its own loop; reusing the old lock
+        there raised "bound to a different event loop" or waited forever)."""
+        loop = asyncio.get_running_loop()
+        held = self.locks.get(sid)
+        if held is None or held[0] is not loop:
+            held = self.locks[sid] = (loop, asyncio.Lock())
+        return held[1]
 
     SEND_TIMEOUT = 2.0
 
