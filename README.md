@@ -247,6 +247,12 @@ The backend needs only the gateway key (`CUBEVISION_LOCAL_KEY` in `.env`). The g
 
 `backend/scripts/model_bench.py` compares local and cloud latency and accuracy for all three; `backend/scripts/voice_smoke.py --models local|cloud` runs the whole voice loop against a running server.
 
+## Start, Stop and Start over
+
+A session is either idle or running. Idle: the web app shows Start, the glasses are released, nothing is watched, heard or said. Start (web app or phone) makes it running on both; Stop (the web app's header, or "Release glasses" on the phone) goes back to idle and keeps the cube and the plan, so Start resumes; Start over clears them and also ends idle.
+
+The phone app can be built with the server address and access token baked in, so neither has to be typed: `CUBEVISION_AUTH_TOKEN=... CUBEVISION_DEFAULT_SERVER=<host> ./gradlew assembleRelease` in `mobile/android` (values come from the environment at build time and are not in the repo).
+
 ## Authentication
 
 Set `CUBEVISION_AUTH_TOKEN` (in `.env`, or the container environment) and every HTTP route and both WebSockets require it; see PROTOCOL.md. The web app asks for the token on its Start screen and remembers it in the browser; the phone app has an "Access token" field under the server address. Only `GET /health` and `GET /api/auth` answer without it. With the variable unset the server is open, which is only acceptable on a trusted network. The models gateway on the GPU machine has its own key (`CUBEVISION_LOCAL_KEY`), and the services behind it listen on localhost only.

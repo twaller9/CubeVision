@@ -50,6 +50,8 @@ client can find out whether to ask for one. With no token configured everything 
   "settings": {"voice_output": "web", "mic_source": "glasses", "level": "full", "mic": "on", "stt": "local", "tts": "local", "llm": "local"},
   "started": false,                 // Start was pressed on the phone or the web app (shared)
   "clients": {"device": true, "camera": true, "device_mic": true, "viewers": 1},
+                                    // + "link": {"recv_fps", "glasses_fps", "uplink_ms", "slow"} while a phone streams;
+                                    //   slow = frames leave the glasses but barely reach the server
                                     // camera = a frame arrived in the last 2 s
   "voice": {"state": "idle",        // idle | hearing | thinking | speaking
             "stt": true, "tts": true, "llm": true,    // some provider works for this
@@ -85,7 +87,7 @@ Every event has `type`. Events never carry `say` any more; anything spoken arriv
 | `welcome` | | reply to `hello` |
 | `settings` | `settings` | settings changed (also sent to a device right after `welcome`) |
 | `reset` | | session started over |
-| `start` / `stop` | | Start was pressed on the other client (`stop`: the phone released the glasses). A device that gets `start` begins streaming; a viewer passes its Start gate. Also sent to a device right after `welcome` + `settings` when the session is already started. |
+| `start` / `stop` | | The session was started / stopped (see `start` / `stop` under client messages). A device that gets `start` begins streaming, one that gets `stop` releases the glasses; a viewer leaves / returns to its Start screen. `start` is also sent to a device right after `welcome` + `settings` when the session is already running. |
 | `scan_progress` | `faces_seen`, `missing`, `stickers_known` | scan advanced |
 | `scan_error` | `errors`, `ambiguous` | scan inconsistent |
 | `solution` | `orientation`, `steps`, `total_moves` | cube fully read, plan ready. The display frame switches from scan frame to solving frame (`orientation.rotation_from_scan` is the whole-cube rotation between them). `orientation` is for drawing only: the coach never asks the user to hold the cube a particular way. |
@@ -132,7 +134,7 @@ JSON:
 | `hello` | `device`, `app_version`, `caps` | device | `caps` ⊇ `["speech","stop_audio","settings"]` for v2 relays |
 | `settings` | any of the settings keys | any | change settings |
 | `local` | `url` | viewer | set the address of the local models gateway for every session, now, without a restart (`""` = the default). Kept across restarts. The result shows in `snapshot.voice.local` = `{"url", "default", "configured", "ok", "note"}`; a URL that is not a plain http(s) address gets a `warning` event. Also `POST /api/local {"url"}`. |
-| `start` / `stop` | | any | shared Start (idempotent; only a change is broadcast). The phone sends `start` when it begins streaming and `stop` when it releases the glasses. |
+| `start` / `stop` | | any | The session has two states. **Idle** (not started, the default, and where Stop and Start over end): the web app shows its Start screen, the phone releases the glasses, camera frames and mic audio are dropped and the coach says nothing. **Running** (after `start`): the phone streams, the cube is read, the coach talks. `stop` keeps the cube and the plan, so `start` resumes; `reset` clears them and also ends idle. Both are idempotent and only a change is broadcast. `snapshot.started` says which state it is. |
 | `speech_started` / `speech_ended` | `id` | whichever client plays audio | playback boundaries, used for barge-in and pacing |
 | `command` | `action`: `next` \| `back` \| `repeat` \| `rescan` \| `reset` | any | same as saying it |
 | `say` | `text` | viewer | a typed user utterance (also used by tests) |

@@ -72,3 +72,20 @@ def test_cors_preflight_and_401_are_readable_by_the_web_app(locked):
     assert r.status_code == 200 and "authorization" in r.headers["access-control-allow-headers"].lower()
     r = c.get("/api/a3", headers={"Origin": "https://cube.example.com"})
     assert r.status_code == 401 and r.headers.get("access-control-allow-origin") == "*"
+
+
+def test_built_web_app_is_public_but_the_api_stays_locked(locked, monkeypatch, tmp_path):
+    (tmp_path / "_nuxt").mkdir()
+    (tmp_path / "index.html").write_text("<html>app</html>")
+    (tmp_path / "_nuxt" / "a.js").write_text("console.log(1)")
+    (tmp_path.parent / "secret.txt").write_text("nope")
+    monkeypatch.setattr(server, "WEB_DIR", tmp_path.resolve())
+    c = locked
+    assert c.get("/").text == "<html>app</html>"                       # the page loads without a token
+    assert c.get("/_nuxt/a.js").status_code == 200
+    assert c.get("/some/app/route").text == "<html>app</html>"         # the app's own routes
+    for path in ("/api/default", "/api/diag", "/api/vision/debug.jpg", "/docs", "/openapi.json", "/dashboard"):
+        assert c.get(path).status_code == 401, path
+    assert c.get("/..%2Fsecret.txt").status_code in (401, 404)          # no climbing out
+    assert c.get("/missing.js").status_code == 401                      # not a file: treated like the API
+    assert c.post("/", json={}).status_code == 401

@@ -318,6 +318,7 @@ class Coach:
         self.clock = clock or Clock()
         self.session.clock = self.clock.now
         self.vision_enabled = vision_enabled
+        self.active = True               # False while the session is not started: say nothing, nudge nothing
         self.queue: list[Line] = []
         self.pending: Line | None = None     # popped by the worker, TTS in progress (SM-2/3)
         self.playing: Playing | None = None
@@ -629,7 +630,7 @@ class Coach:
 
     # ================================================================== speech queue
     def enqueue(self, line: Line) -> None:
-        if not line.text:
+        if not line.text or not self.active:
             return
         line.text = phrasing.scrub(line.text, self._colours()) if phrasing.has_notation(line.text) else line.text
         pend = self.pending
@@ -1057,6 +1058,8 @@ class Coach:
         """Called about twice a second by the server (and explicitly by tests)."""
         s = self.session
         now = self.clock.now()
+        if not self.active:
+            return
         if self.hearing_since is not None and now - self.hearing_since > HEARING_TIMEOUT_S:
             self.hearing_since = None
             await self._voice()

@@ -40,7 +40,10 @@ export function useSession() {
 
   function wsBase() {
     const configured = config.public.backendWs as string
-    return (configured || `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.hostname}:8000`).replace(/\/$/, '')
+    const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
+    // "same-origin": this page is served by the backend itself (CUBEVISION_WEB_DIR), one address for both
+    if (configured === 'same-origin') return `${scheme}://${location.host}`
+    return (configured || `${scheme}://${location.hostname}:8000`).replace(/\/$/, '')
   }
   const session = () => (config.public.session as string) || 'default'
   const httpBase = () => wsBase().replace(/^ws/, 'http')

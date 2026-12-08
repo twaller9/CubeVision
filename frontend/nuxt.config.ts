@@ -7,6 +7,7 @@ export default defineNuxtConfig({
   runtimeConfig: {
     public: {
       // Backend WebSocket base, e.g. ws://192.168.1.20:8000. Empty = same host, port 8000.
+      // 'same-origin' = the backend serves this page itself (its CUBEVISION_WEB_DIR).
       backendWs: '', // NUXT_PUBLIC_BACKEND_WS
       session: 'default' // NUXT_PUBLIC_SESSION
     }

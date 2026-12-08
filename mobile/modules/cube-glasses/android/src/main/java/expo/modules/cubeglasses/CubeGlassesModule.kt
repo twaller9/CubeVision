@@ -125,6 +125,23 @@ class CubeGlassesModule : Module() {
   @Volatile private var autoStarting = false
 
   /**
+   * The server says the session is stopped (Stop or Start over on the web app, or by voice):
+   * release the glasses. Never answers the server, so it can't loop.
+   */
+  private fun onServerStop() {
+    if (!active && !streaming) return
+    android.os.Handler(android.os.Looper.getMainLooper()).post {
+      try {
+        release()
+        appContext.currentActivity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        android.util.Log.i("CubeGlasses", "server stop -> released the glasses")
+      } catch (t: Throwable) {
+        android.util.Log.w("CubeGlasses", "server stop failed", t)
+      }
+    }
+  }
+
+  /**
    * The server says the session is started (web app's Start, or on reconnect). Start streaming
    * with the saved quality / send fps if we can and aren't already. Never answers the server,
    * so it can't loop. Main thread.
@@ -192,7 +209,7 @@ class CubeGlassesModule : Module() {
     when (event.optString("type")) {
       "settings" -> applySettings(event.optJSONObject("settings") ?: event)
       "start" -> onServerStart()
-      // "stop" from the server is ignored on purpose: only the phone releases the glasses.
+      "stop" -> onServerStop()
     }
     // Audio stays on the native side; JS only needs the text.
     event.remove("audio_b64")
@@ -286,6 +303,11 @@ class CubeGlassesModule : Module() {
       if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
       else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }.runOnQueue(Queues.MAIN)
+
+    // Server address and access token baked into this build (see android/build.gradle); "" = none.
+    Function("getDefaults") {
+      mapOf("server" to BuildConfig.DEFAULT_SERVER, "token" to BuildConfig.DEFAULT_TOKEN)
+    }
 
     Function("getPref") { key: String ->
       context.getSharedPreferences("cubeglasses", android.content.Context.MODE_PRIVATE).getString(key, null)

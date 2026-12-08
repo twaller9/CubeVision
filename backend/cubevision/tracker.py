@@ -17,8 +17,8 @@ from typing import Callable
 
 import numpy as np
 
-from .assemble import PROB_COLOURS, FaceObservation, ScanBuffer, rotate
-from .cube import FACES, FACE_TURNS, apply, centers, invert, simplify
+from .assemble import EDGE_KEYS, NEIGHBOURS, PROB_COLOURS, FaceObservation, ScanBuffer, rotate
+from .cube import FACES, FACE_TURNS, OPPOSITE, apply, centers, invert, simplify
 from .pieces import CORNER_NAMES, CORNER_STICKERS, EDGE_NAMES, EDGE_STICKERS
 from .solver.cfop import DEFAULT_SCHEME, Solution, solve
 from . import phrasing
@@ -27,10 +27,19 @@ MATCH_TOLERANCE = 1      # stickers allowed to disagree (vision noise), face_mat
 # --- soft tracking (Session._on_track). Scores are log-likelihoods ("nats"); one sticker read
 # confidently as the colour a cube predicts, rather than another colour, is worth about 2.4.
 VIEW_FLOOR = 0.3         # each view's colour probabilities are mixed with this much uniform
+RO_MIX = 0.2             # red and orange are a small hue step apart and swap with the light (a side in
+                         # shadow reads red where it is orange): this share of each one's probability goes
+                         # to the other, so a red/orange disagreement is weak evidence, any other strong
+FLIP_PENALTY = 0.75      # vision names the sides of a frame together, so one centre read red for orange
+                         # (or the reverse) names the whole frame as the cube turned half way round: two
+                         # sides are called by their opposites and the third is turned 180 degrees. Every
+                         # frame may be read that way round, at this cost
+ROT_PENALTY = 5.0        # cost of a view fitting only when turned differently than its neighbours say
 WINDOW_VIEWS = 16        # face views the scores are summed over (about a second of video)
 SWITCH_MARGIN = 9.0      # another cube must beat the believed one by this much over the window
 WRONG_EXTRA = 3.0        # ...and by this much more when it means "the user made a wrong turn"
-SUPPORT_NATS = 2.0       # a view "supports" the other cube when it prefers it by this much
+SUPPORT_NATS = 1.5       # a view "supports" the other cube when it prefers it by this much (two
+                         # stickers that differ only as red/orange are worth about 1.8)
 SUPPORT_VIEWS = 3        # views that must support it (one more for a wrong turn)
 FINISH_VIEWS = 5         # views (of at least two different sides) before the last move counts as done
 AMBIGUOUS_NATS = 3.0     # the best alternative must beat the next one by this, else wait
@@ -46,7 +55,10 @@ SKIP_ONE_FACE_VIEWS = 24 # Or, when only one side is being shown: this many view
 SKIP_ONE_FACE_MARGIN = 30.0   # ...by this margin in total,
 SKIP_MAX_AGAINST = 2     # ...with at most this many views anywhere that prefer the old cube
 RECENT_VIEWS = 6         # the newest views must fit the new cube in absolute terms, not just better:
-RECENT_MAX_BAD = 0.34    # ...at most this share of them may disagree with it
+RECENT_MAX_BAD = 0.34    # ...at most this share of them may disagree with it,
+RECENT_BEHIND = 3.0      # ...and no other cube may explain them better than it by more than this (after
+                         # two quick turns the window holds views from before and after, and a cube
+                         # that is neither can explain the mixture best)
 WRONG_PRIOR = 5.0        # cost per wrong turn assumed
 DISAGREE_NATS = 5.0      # a view this much worse than its own best reading disagrees with the cube
 WIDE_AFTER = 10          # frames in a row the cube explains badly -> also try three wrong turns
@@ -78,14 +90,24 @@ def _face_grid(state: str, centre: str):
 _ROT_IDX = [np.array(rotate([[0, 1, 2], [3, 4, 5], [6, 7, 8]], k)).reshape(-1) for k in range(4)]
 _COL_IDX = {c: i for i, c in enumerate(PROB_COLOURS)}
 _ROWS = np.arange(9)[None, :]
+_OPP_IDX = [FACES.index(OPPOSITE[f]) for f in FACES]
+_NB_IDX = [[FACES.index(n) for n in NEIGHBOURS[f]] for f in FACES]
+# readings of a frame's side names: as given, or the cube turned half way round one of its three
+# axes (the two sides on the axis keep their names, the other four are their opposites)
+_FLIPS = [list(range(6))] + [[i if FACES[i] in ax else _OPP_IDX[i] for i in range(6)] for ax in ("UD", "RL", "FB")]
+_FLIP_COST = np.array([0.0] + [FLIP_PENALTY] * 3)
 
 
 class _View:
     """One face view as soft evidence: log-probability of each colour at each sticker."""
-    __slots__ = ("centre", "frame", "tables", "best", "_cache", "_set_id", "_set_vals")
+    __slots__ = ("centre", "frame", "tables", "best", "hints", "_set_id", "_set_vals")
 
     def __init__(self, obs: FaceObservation, frame: int):
         self.centre, self.frame = obs.center, frame
+        nb = dict(obs.neighbors or {})
+        if obs.up and not nb.get("top"):
+            nb["top"] = obs.up
+        self.hints = [nb.get(key) for key in EDGE_KEYS]                  # centre colour across each image edge
         P = np.full((9, 6), 1 / 6)
         for r in range(3):
             for c in range(3):
@@ -97,40 +119,70 @@ class _View:
                 elif obs.grid[r][c] in _COL_IDX:
                     P[i] = 0.02
                     P[i][_COL_IDX[obs.grid[r][c]]] = 0.9
-        L = np.log((1 - VIEW_FLOOR) * P / P.sum(1, keepdims=True) + VIEW_FLOOR / 6)
+        P /= P.sum(1, keepdims=True)
+        r, o = P[:, _COL_IDX["R"]].copy(), P[:, _COL_IDX["O"]].copy()
+        P[:, _COL_IDX["R"]], P[:, _COL_IDX["O"]] = (1 - RO_MIX) * r + RO_MIX * o, (1 - RO_MIX) * o + RO_MIX * r
+        L = np.log((1 - VIEW_FLOOR) * P + VIEW_FLOOR / 6)
         L[4] = 0.0                                                       # the centre only names the face
         self.tables = [L[idx] for idx in _ROT_IDX]                       # the view turned 0..3 quarter turns
         self.best = float(L.max(1).sum())                                # its own most likely reading
-        self._cache: dict[str, float] = {}
         self._set_id, self._set_vals = -1, None
 
-    def ll(self, state: str, face_of: dict[str, int]) -> float:
-        """How well this view fits `state` (best of the four rotations of the face)."""
-        f = face_of.get(self.centre)
-        if f is None:
-            return self.best - 30.0
-        g = state[f * 9:f * 9 + 9]
-        v = self._cache.get(g)
-        if v is None:
-            v = self._cache[g] = float(self.fit(np.array([[_COL_IDX.get(ch, 0) for ch in g]]))[0])
-        return v
+    def _turn(self, f: int, h: int, face_of: dict[str, int]) -> int | None:
+        """Quarter turns from the image grid to the net of face `f` (reading the frame's side
+        names as `_FLIPS[h]`), from the neighbours vision saw; None when they don't say."""
+        ks = set()
+        for d, col in enumerate(self.hints):
+            g = face_of.get(col) if col else None
+            if g is not None and _FLIPS[h][g] in _NB_IDX[f]:
+                ks.add((_NB_IDX[f].index(_FLIPS[h][g]) - d) % 4)
+        return ks.pop() if len(ks) == 1 else None
 
-    def fit(self, cols: np.ndarray) -> np.ndarray:
-        """(n, 9) colour indices of n candidate faces -> (n,) fit of this view to each."""
-        rows = _ROWS
-        return np.max([t[rows, cols].sum(1) for t in self.tables], axis=0)
+    def _face_fit(self, cols: np.ndarray, k: int | None) -> np.ndarray:
+        """(n, 9) colour indices of n candidate faces -> (n,) fit of this view to each, at its
+        best rotation (any other than `k`, when given, costs ROT_PENALTY)."""
+        per = np.array([t[_ROWS, cols].sum(1) for t in self.tables])     # (4 rotations, n)
+        free = per.max(0)
+        return free if k is None else np.maximum(per[k], free - ROT_PENALTY)
 
     def fit_set(self, cs: "_CandSet") -> np.ndarray:
-        """Fit to every candidate of a set, (len(cs.states),). Cached per set."""
+        """Fit to every candidate of a set under each reading of the frame, (len(_FLIPS),
+        len(cs.states)), without the reading's cost. Cached per set."""
         if self._set_id != cs.serial:
-            f = cs.face_of.get(self.centre)
-            if f is None:
-                self._set_vals = np.full(len(cs.states), self.best - 30.0)
+            f0 = cs.face_of.get(self.centre)
+            if f0 is None:
+                self._set_vals = np.full((len(_FLIPS), len(cs.states)), self.best - 30.0)
             else:
-                cols, inv = cs.faces[f]
-                self._set_vals = self.fit(cols)[inv]
+                done: dict = {}
+                rows = []
+                for h in range(len(_FLIPS)):
+                    f = _FLIPS[h][f0]
+                    key = (f, self._turn(f, h, cs.face_of))
+                    if key not in done:
+                        cols, inv = cs.faces[f]
+                        done[key] = self._face_fit(cols, key[1])[inv]
+                    rows.append(done[key])
+                self._set_vals = np.array(rows)
             self._set_id = cs.serial
         return self._set_vals
+
+
+def _fits(views: list, cs: "_CandSet") -> list:
+    """Per view, its fit to every candidate of `cs`. The views of one frame are read the same
+    way round (see FLIP_PENALTY): for each candidate the reading that suits the frame best."""
+    out = []
+    n = np.arange(len(cs.states))
+    i = 0
+    while i < len(views):
+        j = i + 1
+        while j < len(views) and views[j].frame == views[i].frame:
+            j += 1
+        per = [v.fit_set(cs) for v in views[i:j]]
+        h = (np.sum(per, axis=0) - _FLIP_COST[:, None]).argmax(0)       # per candidate
+        share = _FLIP_COST[h] / (j - i)
+        out += [p[h, n] - share for p in per]
+        i = j
+    return out
 
 
 class _CandSet:
@@ -153,6 +205,13 @@ class _CandSet:
                 inv[n] = uniq.setdefault(g, len(uniq))
             cols = np.array([[_COL_IDX.get(ch, 0) for ch in g] for g in uniq])
             self.faces.append((cols, inv))
+
+
+def _axis(view: _View, cs: _CandSet) -> int:
+    """Which pair of opposite sides a view shows (the camera never sees both, and one of them may
+    have been named as the other)."""
+    f = cs.face_of.get(view.centre, -1)
+    return min(f, _OPP_IDX[f]) if f >= 0 else -1
 
 
 def face_matches(state: str, obs: FaceObservation, tol: int = MATCH_TOLERANCE) -> bool:
@@ -610,7 +669,11 @@ class Session:
         things look bad), using the colour probabilities; the scores are summed over the last
         few views. The belief only changes when one alternative explains several recent views
         clearly better, so a misread sticker, a face outline that is a little off or a blurred
-        frame changes nothing. "Lost" (scan again) is the last resort after a long run of views
+        frame changes nothing. Vision's names for the sides are evidence too, not fact: a frame
+        may be read as the cube turned half way round (FLIP_PENALTY), red and orange count as
+        nearly the same colour (RO_MIX), and where vision saw a side's neighbours they say which
+        way round the side is (ROT_PENALTY), which is what tells a turn of the side being looked
+        at from its opposite. "Lost" (scan again) is the last resort after a long run of views
         that nothing nearby explains."""
         self._frame_no += 1
         recs = [_View(o, self._frame_no) for o in observations]
@@ -618,7 +681,7 @@ class Session:
         self.long = (self.long + recs)[-LONG_VIEWS:]
         wide = self.poor_frames >= WIDE_AFTER and self._frame_no % WIDE_EVERY == 0
         cs = self._candidates(wide)                      # index 0 = the cube we believe in
-        fits = [r.fit_set(cs) for r in self.window]      # per view, (candidates,)
+        fits = _fits(self.window, cs)                    # per view, (candidates,)
         total = cs.prior + (np.sum(fits, axis=0) if fits else 0.0)
         gain = total - total[0]
         order = np.argsort(-gain)[:4]
@@ -626,6 +689,15 @@ class Session:
                             "top": [(round(float(gain[i]), 1), *cs.meta[i][:1], cs.meta[i][1] if cs.meta[i][0] == "advance"
                                      else cs.meta[i][2]) for i in order if i != 0][:3]}
         b = int(order[0]) if order[0] != 0 else (int(order[1]) if len(order) > 1 else 0)
+        if b != 0 and gain[b] >= SWITCH_MARGIN and cs.meta[b][0] == "partial":
+            # half way through a half turn: on the way, neither done nor wrong (as long as that
+            # really is what the newest views show)
+            recent = fits[-RECENT_VIEWS:]
+            bad = sum(1 for r, v in zip(self.window[-RECENT_VIEWS:], recent) if r.best - float(v[b]) > DISAGREE_NATS)
+            if bad <= RECENT_MAX_BAD * len(recent):
+                self.poor_frames = 0
+                return []
+            b = 0
         if b != 0 and gain[b] >= SWITCH_MARGIN:
             kind, a, wrong = cs.meta[b]
             sup = [r for r, v in zip(self.window, fits) if v[b] - v[0] >= SUPPORT_NATS]
@@ -640,8 +712,13 @@ class Session:
                 need, need_views, need_faces = max(need, SKIP_MARGIN), SKIP_VIEWS, SKIP_FACES
             recent = list(zip(self.window, fits))[-RECENT_VIEWS:]
             bad = sum(1 for r, v in recent if r.best - float(v[b]) > DISAGREE_NATS)
+            if far:                       # a cube that far away must explain everything in the window
+                bad_all = sum(1 for r, v in zip(self.window, fits) if r.best - float(v[b]) > DISAGREE_NATS)
+                bad = max(bad, bad_all * len(recent) / len(self.window))
+            now = cs.prior + np.sum([v for _, v in recent], axis=0)
             if (gain[b] >= need and len(sup) >= need_views and bad <= RECENT_MAX_BAD * len(recent)
-                    and len({r.centre for r in sup}) >= need_faces and gain[b] - runner >= AMBIGUOUS_NATS):
+                    and now[b] >= float(now.max()) - RECENT_BEHIND
+                    and len({_axis(r, cs) for r in sup}) >= need_faces and gain[b] - runner >= AMBIGUOUS_NATS):
                 # keep only the views that fit the new cube at least as well as the old one
                 self.window = [r for r, v in zip(self.window, fits) if v[b] >= v[0]]
                 self.long = list(self.window)
@@ -657,7 +734,7 @@ class Session:
             return self._advance(skip)
         # nothing changed (as far as we can tell). Is the cube we believe in still what we see?
         if recs:
-            bad = sum(1 for r in recs if r.best - float(r.fit_set(cs)[0]) > DISAGREE_NATS)
+            bad = sum(1 for r, v in zip(recs, fits[-len(recs):]) if r.best - float(v[0]) > DISAGREE_NATS)
             if bad and bad * 2 >= len(recs):
                 self.poor_frames += 1
             else:
@@ -674,7 +751,7 @@ class Session:
         idx = [i for i, m in enumerate(cs.meta) if m[0] == "advance" and m[1] >= SKIP_MOVES]
         if not idx or len(self.long) < SKIP_VIEWS:
             return None
-        fits = np.array([r.fit_set(cs) for r in self.long])            # (views, candidates)
+        fits = np.array(_fits(self.long, cs))                          # (views, candidates)
         diff = fits[:, idx] - fits[:, [0]]                              # each view: candidate vs believed cube
         gain = diff.sum(0) + cs.prior[idx]
         k = int(np.argmax(gain))
@@ -688,7 +765,7 @@ class Session:
         bad = sum(1 for r, v in zip(self.long[-RECENT_VIEWS:], recent) if r.best - float(v) > DISAGREE_NATS)
         if bad > RECENT_MAX_BAD * len(recent):
             return None
-        faces = {r.centre for r in sup}
+        faces = {_axis(r, cs) for r in sup}
         two_sides = gain[k] >= SKIP_MARGIN and len(sup) >= SKIP_VIEWS and len(faces) >= SKIP_FACES
         one_side = (gain[k] >= SKIP_ONE_FACE_MARGIN and len(sup) >= SKIP_ONE_FACE_VIEWS
                     and against <= SKIP_MAX_AGAINST)
@@ -699,7 +776,8 @@ class Session:
     def _candidates(self, wide: bool) -> _CandSet:
         """The believed cube (index 0) and the cubes near it, each with a log prior and what it
         would mean: ("advance", a, None) = the next `a` expected moves were done; ("wrong", a, b)
-        = `a` plan moves were done, then the wrong turns `b`."""
+        = `a` plan moves were done, then the wrong turns `b`; ("partial", 0, b) = the expected
+        half turn is a quarter turn `b` under way."""
         key = (self.pos, tuple(self.undo), id(self.solution), wide)
         if self._cand_key == key:
             return self._cands
@@ -710,8 +788,12 @@ class Session:
             if st != cur and (st not in out or out[st][0] < prior):
                 out[st] = (prior, kind, a, b)
 
+        fut = self._future()
+        if fut and fut[0][0].endswith("2"):              # a half turn is often made as two quarter turns
+            for q in (fut[0][0][0], fut[0][0][0] + "'"):
+                put(apply(cur, q), -ADVANCE_PRIOR, "partial", 0, [q])
         st = cur
-        for j, (m, _) in enumerate(self._future()[:LOOKAHEAD], 1):
+        for j, (m, _) in enumerate(fut[:LOOKAHEAD], 1):
             st = apply(st, m)
             put(st, -ADVANCE_PRIOR - ADVANCE_PRIOR_MORE * (min(j, ADVANCE_PRIOR_CAP) - 1), "advance", j, None)
         flat = self.flat
@@ -763,7 +845,7 @@ class Session:
         if sum(1 for v in per_face.values() if v >= 2) < NEAR_MIN_FACES:
             return None
         cs = self._near_states(self.lost_state, radius)
-        fits = [r.fit_set(cs) for r in self.window]
+        fits = _fits(self.window, cs)
         total = cs.prior + np.sum(fits, axis=0)
         order = np.argsort(-total)
         i = int(order[0])
@@ -809,6 +891,13 @@ class Session:
         flat = self.flat
         self.misses, self.recent = 0, []
         ev: list[dict] = []
+        if not k and not self.undo and len(wrong) == 1 and self.pos > (
+                self.step_ends[self.cur_step - 1] if self.cur_step else 0):
+            last = flat[self.pos - 1]
+            if wrong[0][0] == last[0] and (last.endswith("2") or wrong == invert([last])):
+                # the last move of this step taken back (or seen done too early; all or half of
+                # a half turn): simply a step back, nothing to undo and no mistake
+                return self.cmd_back()
         if k:
             plan = flat[self.pos:self.pos + k]
             self._count(plan, ["plan"] * k, self.pos)

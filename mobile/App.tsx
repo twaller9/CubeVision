@@ -96,6 +96,37 @@ async function hasBluetoothPermission(): Promise<boolean> {
   return PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.BLUETOOTH_CONNECT);
 }
 
+/** Defaults baked into this build: server address and access token (empty strings when none). */
+function bakedDefaults(): { server: string; token: string } {
+  try {
+    return CubeGlasses.getDefaults();
+  } catch {
+    return { server: '', token: '' };
+  }
+}
+
+/** The server URL to connect to at launch: the saved one, else the baked-in default; with a token. */
+function launchUrl(): string | null {
+  const baked = bakedDefaults();
+  // A build that ships a different default server than the one last applied switches to it once
+  // (so installing a new build is enough); an address typed afterwards is kept as usual.
+  if (baked.server && readPref('appliedDefault') !== baked.server) {
+    const url = normaliseServerUrl(baked.server);
+    CubeGlasses.setPref('appliedDefault', baked.server);
+    if (url) {
+      const full = baked.token ? `${url}&token=${encodeURIComponent(baked.token)}` : url;
+      CubeGlasses.setPref('serverUrl', full);
+      if (baked.token) CubeGlasses.setPref('serverToken', baked.token);
+      return full;
+    }
+  }
+  const saved = readPref('serverUrl') ?? (baked.server ? normaliseServerUrl(baked.server) : null);
+  if (!saved) return null;
+  if (/[?&]token=/.test(saved)) return saved;
+  const token = readPref('serverToken') || baked.token;
+  return token ? `${saved}&token=${encodeURIComponent(token)}` : saved;
+}
+
 function readPref(key: string): string | null {
   try {
     return CubeGlasses.getPref(key);
@@ -105,8 +136,8 @@ function readPref(key: string): string | null {
 }
 
 export default function App() {
-  const [urlInput, setUrlInput] = useState(() => shortUrl(readPref('serverUrl') ?? ''));
-  const [tokenInput, setTokenInput] = useState(() => readPref('serverToken') ?? '');
+  const [urlInput, setUrlInput] = useState(() => shortUrl(launchUrl() ?? readPref('serverUrl') ?? bakedDefaults().server));
+  const [tokenInput, setTokenInput] = useState(() => readPref('serverToken') || bakedDefaults().token);
   const [server, setServer] = useState({ connected: false, status: '' });
   const [registration, setRegistration] = useState('UNAVAILABLE');
   const [stream, setStream] = useState('STOPPED');
@@ -223,8 +254,11 @@ export default function App() {
     ];
     if (!started.current) {
       started.current = true;
-      const saved = readPref('serverUrl');
-      if (saved) CubeGlasses.connect(saved);
+      const saved = launchUrl();
+      if (saved) {
+        CubeGlasses.setPref('serverUrl', saved);
+        CubeGlasses.connect(saved);
+      }
       setupGlasses(false);
     }
     // Coming back from the Meta AI app (or any other app): re-read the link state instead of
@@ -332,7 +366,7 @@ export default function App() {
   // While Advanced is open and frames flow: what the server really does with them.
   useEffect(() => {
     if (!advanced || !streaming || !server.connected) return;
-    const url = statsUrl(readPref('serverUrl') ?? '');
+    const url = statsUrl(launchUrl() ?? '');
     if (!url) return;
     let alive = true;
     const poll = async () => {
@@ -395,7 +429,7 @@ export default function App() {
             autoCorrect={false}
             secureTextEntry
             returnKeyType="go"
-            placeholder="Access token (if the server asks for one)"
+            placeholder={bakedDefaults().token ? 'Access token (built in)' : 'Access token (if the server asks for one)'}
             placeholderTextColor={C.faint}
           />
         </View>

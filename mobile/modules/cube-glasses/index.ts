@@ -50,6 +50,8 @@ declare class CubeGlassesModule extends NativeModule<CubeGlassesEvents> {
   setMicForwarding(on: boolean): Promise<string>;
   getMicState(): Promise<{ on: boolean; wanted: boolean; route: string }>;
   setKeepScreenOn(on: boolean): Promise<void>;
+  /** Server address and access token baked into this build ("" = none). */
+  getDefaults(): { server: string; token: string };
   getPref(key: string): string | null;
   setPref(key: string, value: string): void;
 }

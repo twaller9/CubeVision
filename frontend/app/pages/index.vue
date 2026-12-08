@@ -171,23 +171,36 @@ async function submitToken() {
 // on this page, so the browser may keep sound paused until one (the page then says so).
 // "Start over" (here, on the phone or by voice), or the phone released / unlinked the glasses:
 // back to the Start screen.
-onBatch(({ events }) => {
-  if (!gateDone.value || !events.some(e => e.type === 'reset' || e.type === 'stop')) return
+function backToStart() {
+  if (!gateDone.value) return
   gateDone.value = false
   settingsOpen.value = false
   showHistory.value = false
+  autoSolve.value = false
+}
+onBatch(({ events }) => {
+  if (events.some(e => e.type === 'reset' || e.type === 'stop')) backToStart()
 })
+// The page mirrors the session: started = running (no gate), not started = the Start screen.
 watch(() => snapshot.value?.started, (on) => {
+  if (on === false) return backToStart()
   if (!on || gateDone.value) return
   gateDone.value = true
   unlocked.value = true
   voice.ensureCtx().resume().catch(() => {})
   if (voice.webMicWanted.value) voice.startMic()
 })
+/** Stop without starting over: the glasses are released and the coach goes quiet; Start resumes. */
+function stopSession() {
+  send({ type: 'stop' })
+  backToStart()
+}
 onMounted(async () => {
   voice.wire()
   await session.start()
-  if (voice.rememberedUnlock()) {
+  // (whether the Start screen shows is decided by snapshot.started, see the watcher above; the
+  // mock backend has no such state, so a remembered unlock skips its gate as before)
+  if (mock.value && voice.rememberedUnlock()) {
     gateDone.value = true
     unlocked.value = true
     voice.ensureCtx()
@@ -298,6 +311,7 @@ watch(wide, measure) // after the card has swapped in
             <svg v-else viewBox="0 0 16 16"><rect x="5.5" y="1.5" width="5" height="8.5" rx="2.5" /><path d="M3 8a5 5 0 0 0 10 0M8 13v2" /></svg>
           </li>
         </ul>
+        <button v-if="gateDone" type="button" class="stop" title="Stop: release the glasses and go back to Start (the solve is kept)" @click="stopSession">Stop</button>
         <button type="button" class="icon" :class="{ open: settingsOpen }" aria-label="Settings" aria-haspopup="dialog" :aria-expanded="settingsOpen" @click="settingsOpen = true">
           <svg viewBox="0 0 20 20"><path d="M3 6h8M15 6h2M3 14h2M9 14h8" /><circle cx="13" cy="6" r="2" /><circle cx="7" cy="14" r="2" /></svg>
         </button>
@@ -420,6 +434,12 @@ watch(wide, measure) // after the card has swapped in
   transition: background-color 0.2s, color 0.2s, border-color 0.2s;
 }
 .icon:hover, .icon.open { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+.stop {
+  height: 28px; padding: 0 12px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.14); background: transparent;
+  color: var(--text-2); font: inherit; font-size: 12px; font-weight: 500; letter-spacing: 0.01em;
+  transition: background-color 0.2s, color 0.2s, border-color 0.2s;
+}
+.stop:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); border-color: rgba(255, 255, 255, 0.24); }
 .icon svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 
 /* ------------------------------------------------ bottom */

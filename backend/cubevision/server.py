@@ -22,6 +22,7 @@ import hmac
 import json
 import logging
 import random
+import re
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -104,7 +105,10 @@ class PluginTTS:
 
 class Hub:
     def __init__(self, tts=None, llm=None, stt_key: str = "", clock=None, vision_enabled: bool = False,
-                 local: LocalModels | None = None):
+                 local: LocalModels | None = None, require_start: bool = False):
+        # require_start: a session does nothing until Start is pressed (the real server). Idle =
+        # camera frames and mic audio are dropped, the coach is silent, the phone releases the glasses.
+        self.require_start = require_start
         # tts / llm / stt_key are the cloud providers; `local` the ones on our own machine
         self.tts, self.llm, self.stt_key, self.clock = tts, llm, stt_key, clock
         self.local = local
@@ -124,6 +128,8 @@ class Hub:
         self.stats: dict[str, FrameStats] = {}
         self.pipes: dict[str, FramePipe] = {}
         self.started: dict[str, bool] = {}     # Start pressed on the phone or the web app (shared)
+        self._slow_since: dict[str, float] = {}
+        self._slow_said: dict[str, float] = {}
 
     def frame_stats(self, sid: str) -> "FrameStats":
         st = self.stats.get(sid)
@@ -142,6 +148,7 @@ class Hub:
                 llm = RoutedLLM(lambda sid=sid: self.providers(sid, "llm"), self._provider_failed)
             self.coaches[sid] = Coach(sid, sess, lambda evs, sid=sid: self.emit(sid, evs), tts=tts,
                                       llm=llm, clock=self.clock, vision_enabled=self.vision_enabled)
+            self.coaches[sid].active = not self.idle(sid)
             if hasattr(self.coaches[sid], "on_reset"):     # SM-19: coach-side hook, if present
                 self.coaches[sid].on_reset = lambda sid=sid: self._on_reset(sid)
         return self.coaches[sid]
@@ -154,6 +161,10 @@ class Hub:
             asyncio.get_running_loop().create_task(self.set_started(sid, False))
         except RuntimeError:
             self.started[sid] = False
+
+    def idle(self, sid: str) -> bool:
+        """Not started yet (or stopped): nothing is watched, heard or said."""
+        return self.require_start and not self.started.get(sid)
 
     def session(self, sid: str) -> Session:
         return self.coach(sid).session
@@ -225,6 +236,9 @@ class Hub:
                              "configured": False, "ok": False, "note": "no key configured on the server"}}
         snap["caption"] = c.caption
         snap["started"] = bool(self.started.get(sid))
+        link = self.link_view(sid)
+        if link is not None:
+            snap["clients"]["link"] = link
         if sid in self.stats:
             snap["frames"] = self.stats[sid].to_dict()
         return snap
@@ -295,7 +309,7 @@ class Hub:
         if side == "glasses":
             self.last_device_audio[sid] = time.monotonic()
         st = self.get_settings(sid)
-        if st["mic"] == "off" or st["mic_source"] != side:
+        if st["mic"] == "off" or st["mic_source"] != side or self.idle(sid):
             return
         order = self.providers(sid, "stt")
         if order:
@@ -399,13 +413,70 @@ class Hub:
         if bool(self.started.get(sid)) == on:
             return False
         self.started[sid] = on
-        await self.emit(sid, [{"type": "start" if on else "stop"}])
+        c = self.coach(sid)
+        if self.require_start:
+            c.active = on
+        if not on:
+            if self.require_start:
+                await c.stop("reset")            # stop talking, forget what was queued
+                recorder.mic_close(sid, "stopped")
+                stt = self.stt.pop(sid, None)
+                if stt is not None and hasattr(stt, "close"):
+                    try:
+                        await stt.close()
+                    except Exception:
+                        pass
+            await self.emit(sid, [{"type": "stop"}])
+            return True
+        await self.emit(sid, [{"type": "start"}])
+        if self.require_start:                   # pick up where the session is
+            if c.session.phase == "scanning":
+                c.intro(force=True)
+            else:
+                c.resay_current()
         return True
+
+    def link_view(self, sid: str) -> dict | None:
+        """How the phone's video is arriving: {"recv_fps", "glasses_fps", "uplink_ms", "slow"}.
+        slow = the glasses deliver frames but hardly any reach us, or they arrive seconds late:
+        the phone's network path to this server is the problem, not the cube reading."""
+        st = self.stats.get(sid)
+        if st is None or not self.devices.get(sid) or self.idle(sid):
+            return None
+        now = time.monotonic()
+        recv = st.rate("recv", now)
+        glasses = (st.last_meta or {}).get("glasses_fps") or 0
+        ups = [r["uplink"] for r in list(st.recent)[-5:] if r.get("uplink") is not None]
+        uplink = sorted(ups)[len(ups) // 2] if ups else None
+        fresh = now - self.last_frame.get(sid, -1e9) < 30
+        slow = bool(fresh and ((glasses >= 8 and recv < 3) or (uplink is not None and uplink > 1500)))
+        return {"recv_fps": recv, "glasses_fps": glasses, "uplink_ms": None if uplink is None else round(uplink),
+                "slow": slow}
+
+    async def _link_check(self, sid: str, c: Coach):
+        """Say so when the phone's connection is too slow to work with (at most every 45 s)."""
+        v = self.link_view(sid)
+        now = time.monotonic()
+        if not v or not v["slow"]:
+            self._slow_since.pop(sid, None)
+            return
+        since = self._slow_since.setdefault(sid, now)
+        if now - since >= 6 and now - self._slow_said.get(sid, -1e9) >= 45:
+            self._slow_said[sid] = now
+            log.warning("phone link slow for %s: %s", sid, v)
+            from .coach import Line
+            c.enqueue(Line("The phone's connection to the computer is very slow, so I can barely see. "
+                           "Check the phone's Wi-Fi.", kind="nudge"))
+            await self.emit(sid, [])
 
     async def ticker(self):
         while True:
             await asyncio.sleep(0.5)
             for sid, c in list(self.coaches.items()):
+                try:
+                    await self._link_check(sid, c)
+                except Exception:
+                    log.exception("link check failed for %s", sid)
                 try:
                     await c.tick()
                     if self.clients(sid) != self.last_clients.get(sid):
@@ -422,7 +493,8 @@ def _make_hub() -> Hub:
     log.info("Cloud voice: STT %s, TTS %s, LLM %s", "elevenlabs" if el else ("plug-in" if LEGACY_SPEECH else "off"),
              "elevenlabs" if el else ("plug-in" if LEGACY_SPEECH else "off"), llm.model if llm else "off")
     log.info("Local models: %s", (local.url or "address from CUBEVISION_LOCAL_URL_CMD") if local else "not set up")
-    return Hub(tts=tts, llm=llm, stt_key=el, vision_enabled=not isinstance(vision, NullVision), local=local)
+    return Hub(tts=tts, llm=llm, stt_key=el, vision_enabled=not isinstance(vision, NullVision), local=local,
+               require_start=True)
 
 
 hub = _make_hub()
@@ -453,8 +525,45 @@ app = FastAPI(title="CubeVision", lifespan=lifespan)
 # `Authorization: Bearer <token>` or `?token=<token>` (WebSockets and <img> URLs cannot set
 # headers). Open without one: /health and /api/auth (lets a client find out whether it needs a
 # token and whether the one it has is right). Not set: everything is open (development on a LAN).
+class _RedactToken(logging.Filter):
+    """Keep the access token out of the access log (it travels in WebSocket and image URLs)."""
+    PAT = re.compile(r"(token=)[^&\s\"']+")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if isinstance(record.msg, str):
+                record.msg = self.PAT.sub(r"\1<redacted>", record.msg)
+            if record.args:
+                record.args = tuple(self.PAT.sub(r"\1<redacted>", a) if isinstance(a, str) else a
+                                    for a in record.args) if isinstance(record.args, tuple) else record.args
+        except Exception:
+            pass
+        return True
+
+
+for _name in ("uvicorn.access", "uvicorn.error", "uvicorn"):
+    logging.getLogger(_name).addFilter(_RedactToken())
+
 AUTH_TOKEN = env("CUBEVISION_AUTH_TOKEN")
 AUTH_OPEN = ("/health", "/api/auth")
+# CUBEVISION_WEB_DIR: a built web app (`nuxt generate` output, frontend/.output/public) served by
+# this server at /, so one address carries the page, the API and the WebSockets. The page's own
+# files hold no secrets and are public; everything under /api and /ws still needs the token.
+WEB_DIR = Path(env("CUBEVISION_WEB_DIR")).resolve() if env("CUBEVISION_WEB_DIR") else None
+NOT_WEB = ("/api", "/ws", "/docs", "/redoc", "/openapi.json", "/dashboard")
+
+
+def web_file(path: str) -> Path | None:
+    """The web app file for a URL path (index.html for the app's own routes), or None."""
+    if WEB_DIR is None or path.startswith(NOT_WEB):
+        return None
+    f = (WEB_DIR / path.lstrip("/")).resolve()
+    if WEB_DIR not in f.parents and f != WEB_DIR:
+        return None                                   # no climbing out of the web directory
+    if f.is_file():
+        return f
+    index = WEB_DIR / "index.html"
+    return index if "." not in Path(path).name and index.is_file() else None
 if not AUTH_TOKEN:
     log.warning("CUBEVISION_AUTH_TOKEN is not set: the API, camera frames and diagnostics are open to "
                 "anyone who can reach this server")
@@ -471,6 +580,7 @@ def token_ok(headers, query) -> bool:
 @app.middleware("http")
 async def require_token(request: Request, call_next):
     if (AUTH_TOKEN and request.method != "OPTIONS" and request.url.path not in AUTH_OPEN
+            and not (request.method in ("GET", "HEAD") and web_file(request.url.path) is not None)
             and not token_ok(request.headers, request.query_params)):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     return await call_next(request)
@@ -761,6 +871,8 @@ async def _frame_worker(sid: str, pipe: FramePipe):
 def submit_frame(sid: str, data: bytes):
     """A camera frame from the device socket. Never blocks the receive loop."""
     t_wall, t_mono = time.time(), time.monotonic()
+    if hub.idle(sid):               # not started: the cube is not being watched
+        return
     hub.last_frame[sid] = t_mono
     st = hub.frame_stats(sid)
     st.mark("recv", t_mono)
@@ -794,6 +906,8 @@ async def _legacy_frame(sid: str, jpeg: bytes, meta: dict, t_wall: float, t_mono
 
 async def handle_frame(sid: str, jpeg: bytes) -> list[dict]:
     """Process one frame now and return its events (REST /frame and tests)."""
+    if hub.idle(sid):
+        return []
     t_wall, t_mono = time.time(), time.monotonic()
     hub.last_frame[sid] = t_mono
     hub.frame_stats(sid).mark("recv", t_mono)
@@ -848,6 +962,7 @@ async def handle_command(sid: str, msg: dict, ws: WebSocket | None = None) -> li
     if t == "command":
         if msg.get("action") == "reset":
             _reset_vision()
+            await hub.set_started(sid, False)       # "Start over" ends in the not-started state
         return await c.command(str(msg.get("action", "")))
     if t == "say":
         await c.user_said(str(msg.get("text", "")), typed=True)
@@ -858,6 +973,7 @@ async def handle_command(sid: str, msg: dict, ws: WebSocket | None = None) -> li
         return []
     if t == "reset":
         _reset_vision()
+        await hub.set_started(sid, False)           # back to the Start screen, glasses released, silent
         return await c.command("reset")
     if t == "config":
         if msg.get("cross_color"):
@@ -1232,6 +1348,17 @@ async def simulate(session: str, body: SimIn):
     return {"events": events, "snapshot": hub.snapshot(session)}
 
 
-@app.get("/")
-async def index():
+@app.get("/dashboard")
+async def dashboard():
     return FileResponse(Path(__file__).parent / "static" / "index.html")
+
+
+@app.get("/{path:path}")
+async def web(path: str):
+    """The built web app when CUBEVISION_WEB_DIR is set; otherwise / is the old dashboard."""
+    f = web_file("/" + path)
+    if f is not None:
+        return FileResponse(f, headers={"Cache-Control": "no-cache"} if f.name == "index.html" else None)
+    if path == "" and WEB_DIR is None:
+        return FileResponse(Path(__file__).parent / "static" / "index.html")
+    return JSONResponse({"error": "not found"}, status_code=404)

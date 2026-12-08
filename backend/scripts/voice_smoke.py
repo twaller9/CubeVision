@@ -122,6 +122,7 @@ async def main(args):
         if args.models:                       # which models answer: local (our GPU machine) or cloud
             st.update(stt=args.models, tts=args.models, llm=args.models)
         await viewer.ws.send(json.dumps(st))
+        await viewer.ws.send(json.dumps({"type": "start"}))      # a session is idle until started
         if args.models:
             await asyncio.sleep(0.5)
             pv = (httpx.get(f"{http_base}/api/{sid}", headers=hdr).json().get("voice") or {}).get("providers") or {}

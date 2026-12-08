@@ -11,6 +11,14 @@ android {
   defaultConfig {
     versionCode 1
     versionName "0.1.0"
+    // Defaults baked into this build (never committed): the server address and its access token,
+    // taken from the environment when the APK is built, so they need not be typed on the phone.
+    //   CUBEVISION_AUTH_TOKEN=... CUBEVISION_DEFAULT_SERVER=10.10.18.47 ./gradlew assembleRelease
+    buildConfigField "String", "DEFAULT_TOKEN", "\"${(System.getenv('CUBEVISION_AUTH_TOKEN') ?: '').replaceAll(/[^A-Za-z0-9._~-]/, '')}\""
+    buildConfigField "String", "DEFAULT_SERVER", "\"${(System.getenv('CUBEVISION_DEFAULT_SERVER') ?: '').replaceAll(/[^A-Za-z0-9.:\/_?=&-]/, '')}\""
+  }
+  buildFeatures {
+    buildConfig true
   }
 }
 
