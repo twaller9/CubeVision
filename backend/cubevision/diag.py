@@ -21,6 +21,19 @@ While solving (mode "all", the default) frames are recorded the same way into ru
 (summary "kind": "solve"), each frame with the tracker's state: plan position, pending undo
 moves, how badly the believed cube fits and the best alternatives (Session.track_debug).
 
+Microphone audio that reaches speech-to-text (never while the mic is muted) is recorded too, in
+runs of their own (summary "kind": "mic"):
+
+    data/diagnostics/<YYYYmmdd-HHMMSS>-<session>-mic/
+        mic.wav       PCM16 mono 16 kHz, exactly what speech-to-text was fed
+        mic.jsonl     timeline: where each second of wall time falls in the audio, every raw
+                      partial / final transcript with its provider, what the coach then accepted,
+                      and when each coach line started and stopped playing (for echo analysis)
+        summary.json
+
+A new mic run starts after 30 s without audio and every 10 minutes. Read them with
+`scripts/mic_diag.py`. CUBEVISION_DIAG_AUDIO=off keeps frames but records no audio.
+
 Env: CUBEVISION_DIAG = all (default) | scan (only while scanning) | off
      CUBEVISION_DIAG_DIR (default backend/data/diagnostics), CUBEVISION_DIAG_MAX_MB (default 3000;
      oldest runs are deleted to stay under it).
@@ -35,6 +48,7 @@ import logging
 import os
 import queue
 import shutil
+import struct
 import threading
 import time
 from dataclasses import asdict, is_dataclass
@@ -132,6 +146,49 @@ def _trim_event(ev: dict) -> dict:
     return out
 
 
+MIC_RATE = 16000
+MIC_GAP_SECS = 30.0      # no mic audio for this long -> the next chunk starts a new mic run
+MIC_MAX_SECS = 600.0     # ...and so does ten minutes of recording
+
+
+def _wav_append(path: Path, pcm: bytes) -> None:
+    """Append PCM16 mono 16 kHz to a WAV file, keeping its header valid after every write."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new = not path.exists()
+    with open(path, "wb" if new else "r+b") as f:
+        if new:
+            f.write(b"RIFF" + struct.pack("<I", 36) + b"WAVEfmt " +
+                    struct.pack("<IHHIIHH", 16, 1, 1, MIC_RATE, MIC_RATE * 2, 2, 16) + b"data" + struct.pack("<I", 0))
+        f.seek(0, 2)
+        f.write(pcm)
+        n = f.tell() - 44
+        f.seek(4)
+        f.write(struct.pack("<I", 36 + n))
+        f.seek(40)
+        f.write(struct.pack("<I", n))
+
+
+class _MicRun:
+    def __init__(self, root: Path, sid: str):
+        self.t0 = time.time()
+        self.mono0 = time.monotonic()
+        safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in sid)[:40]
+        self.dir = root / f"{time.strftime('%Y%m%d-%H%M%S', time.localtime(self.t0))}-{safe}-mic"
+        n = 2
+        while self.dir.exists():
+            self.dir = root / f"{time.strftime('%Y%m%d-%H%M%S', time.localtime(self.t0))}-{safe}-mic-{n}"
+            n += 1
+        self.samples = 0
+        self.last = self.mono0
+        self.last_mark = -1.0
+        self.last_summary = 0.0
+        self.counts: dict[str, int] = {}
+        self.side = self.provider = None
+
+    def now(self) -> float:
+        return round(time.monotonic() - self.mono0, 3)
+
+
 class _Run:
     def __init__(self, root: Path, sid: str, info: dict):
         self.sid = sid
@@ -154,6 +211,7 @@ class ScanRecorder:
         self.root = Path(root or env("CUBEVISION_DIAG_DIR") or BACKEND_DIR / "data" / "diagnostics")
         self.max_bytes = float(max_mb if max_mb is not None else (env("CUBEVISION_DIAG_MAX_MB") or 3000)) * 1e6
         self.runs: dict[str, _Run] = {}
+        self.mics: dict[str, _MicRun] = {}
         self._dirs: set[Path] = set()      # run directories opened by this process (names are per second)
         self.q: queue.Queue = queue.Queue(maxsize=400)
         self.thread: threading.Thread | None = None
@@ -197,6 +255,8 @@ class ScanRecorder:
                     tmp = job[1].with_suffix(".tmp")
                     tmp.write_text(job[2])
                     tmp.replace(job[1])
+                elif kind == "wav":
+                    _wav_append(job[1], job[2])
                 elif kind == "prune":
                     self._prune(job[1])
             except Exception:
@@ -351,6 +411,88 @@ class ScanRecorder:
                     break
         except Exception:
             log.exception("diagnostics: recording an event failed")
+
+    # ------------------------------------------------------------------ microphone
+    @property
+    def audio_enabled(self) -> bool:
+        return self.enabled and (env("CUBEVISION_DIAG_AUDIO") or "on").lower() not in ("off", "0", "no", "false")
+
+    def _mic_summary(self, sid: str, m: _MicRun, force: bool = False, **more):
+        now = time.monotonic()
+        if not force and now - m.last_summary < SUMMARY_SECS:
+            return
+        m.last_summary = now
+        d = {"kind": "mic", "session": sid, "started": m.t0,
+             "started_local": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(m.t0)),
+             "seconds": round(m.last - m.mono0, 1), "audio_seconds": round(m.samples / MIC_RATE, 1),
+             "side": m.side, "provider": m.provider, "counts": m.counts,
+             "outcome": "in_progress", **more}
+        self._put(("text", m.dir / "summary.json", json.dumps(d, indent=1)))
+
+    def mic(self, sid: str, pcm: bytes, side: str, provider: str | None) -> None:
+        """A chunk of mic audio on its way to speech-to-text (PCM16 mono 16 kHz)."""
+        if not self.audio_enabled or not pcm:
+            return
+        try:
+            m = self.mics.get(sid)
+            now = time.monotonic()
+            if m is not None and (now - m.last > MIC_GAP_SECS or now - m.mono0 > MIC_MAX_SECS):
+                self.mic_close(sid, "gap" if now - m.last > MIC_GAP_SECS else "rotated")
+                m = None
+            if m is None:
+                m = self.mics[sid] = _MicRun(self.root, sid)
+                self._put(("prune", m.dir))
+                log.info("diagnostics: recording mic audio to %s", m.dir)
+            if (side, provider) != (m.side, m.provider):
+                m.side, m.provider = side, provider
+                self._put(("line", m.dir / "mic.jsonl", _dumps({"t": m.now(), "type": "source", "side": side,
+                                                                 "provider": provider,
+                                                                 "audio_s": round(m.samples / MIC_RATE, 3)})))
+            t = m.now()
+            if t - m.last_mark >= 1.0:          # where wall time falls in the audio (gaps = mic dropouts)
+                m.last_mark = t
+                self._put(("line", m.dir / "mic.jsonl", _dumps({"t": t, "type": "mark",
+                                                                 "audio_s": round(m.samples / MIC_RATE, 3)})))
+            self._put(("wav", m.dir / "mic.wav", bytes(pcm)))
+            m.samples += len(pcm) // 2
+            m.last = now
+            self._mic_summary(sid, m)
+        except Exception:
+            log.exception("diagnostics: recording mic audio failed")
+
+    def mic_note(self, sid: str, kind: str, **fields) -> None:
+        """Something to place on the mic timeline (a transcript, a coach line starting, ...)."""
+        m = self.mics.get(sid)
+        if m is None or not self.audio_enabled:
+            return
+        try:
+            m.counts[kind] = m.counts.get(kind, 0) + 1
+            self._put(("line", m.dir / "mic.jsonl", _dumps({"t": m.now(), "type": kind,
+                                                             "audio_s": round(m.samples / MIC_RATE, 3), **fields})))
+        except Exception:
+            log.exception("diagnostics: mic note failed")
+
+    def mic_events(self, sid: str, events: list[dict]) -> None:
+        """Session events that matter for the voice loop."""
+        if sid not in self.mics:
+            return
+        for e in events:
+            t = e.get("type")
+            if t == "speech":
+                self.mic_note(sid, "coach_line", id=e.get("id"), text=e.get("text"), line=e.get("kind"),
+                              interrupt=bool(e.get("interrupt")))
+            elif t == "stop_audio":
+                self.mic_note(sid, "stop_audio", reason=e.get("reason"))
+            elif t == "voice":
+                self.mic_note(sid, "voice", state=e.get("state"))
+            elif t == "transcript" and e.get("final"):
+                self.mic_note(sid, "accepted", text=e.get("text"))
+
+    def mic_close(self, sid: str, outcome: str) -> None:
+        m = self.mics.pop(sid, None)
+        if m is not None:
+            self._mic_summary(sid, m, force=True, outcome=outcome)
+            log.info("diagnostics: mic run %s ended: %s (%.0f s of audio)", m.dir.name, outcome, m.samples / MIC_RATE)
 
     def latest(self, n: int = 10) -> list[dict]:
         """Newest runs first, with their summaries (GET /api/diag)."""

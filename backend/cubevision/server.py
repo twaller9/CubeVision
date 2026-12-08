@@ -18,6 +18,7 @@ Without keys the server still runs: a text-only coach.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import random
@@ -29,7 +30,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 from .assemble import FaceObservation, observation_of
@@ -42,6 +43,7 @@ from .eleven import ElevenSTT, ElevenTTS, estimate_seconds
 from .llm import OpenAILLM
 from .pieces import validate
 from .plugins import NullSpeech, NullVision, load_speech, load_vision
+from .providers import LOCAL_NAMES, LocalModels, LocalSTT, RoutedLLM, RoutedTTS
 from .solver.cfop import DEFAULT_SCHEME, solve
 from .tracker import Session
 
@@ -71,9 +73,15 @@ speech = load_speech()          # legacy plug-in (NullSpeech unless CUBEVISION_S
 LEGACY_SPEECH = bool(env("CUBEVISION_SPEECH"))
 
 FRAME, AUDIO = 0x01, 0x02
-DEFAULT_SETTINGS = {"voice_output": "web", "mic_source": "glasses", "level": "2look", "mic": "on"}
+# level "full" = one step for the top face and one to finish (full OLL + PLL); "2look" = two shorter
+# steps each. stt / tts / llm: which model does speech-to-text, the voice and the answers: "local"
+# (our own GPU machine, providers.py) or "cloud"; the other one is used when the chosen one is down.
+DEFAULT_SETTINGS = {"voice_output": "web", "mic_source": "glasses", "level": "full", "mic": "on",
+                    "stt": "local", "tts": "local", "llm": "local"}
 SETTING_VALUES = {"voice_output": ("web", "glasses"), "mic_source": ("glasses", "web"), "level": ("2look", "full"),
-                  "mic": ("on", "off")}      # mic off = one-way coach: nothing the user says is listened to
+                  "mic": ("on", "off"), "stt": ("local", "cloud"), "tts": ("local", "cloud"),
+                  "llm": ("local", "cloud")}
+CLOUD_NAMES = {"stt": "ElevenLabs Scribe", "tts": "ElevenLabs Flash v2.5", "llm": "gpt-6-luna"}      # mic off = one-way coach: nothing the user says is listened to
 
 
 class PluginTTS:
@@ -95,8 +103,11 @@ class PluginTTS:
 
 
 class Hub:
-    def __init__(self, tts=None, llm=None, stt_key: str = "", clock=None, vision_enabled: bool = False):
+    def __init__(self, tts=None, llm=None, stt_key: str = "", clock=None, vision_enabled: bool = False,
+                 local: LocalModels | None = None):
+        # tts / llm / stt_key are the cloud providers; `local` the ones on our own machine
         self.tts, self.llm, self.stt_key, self.clock = tts, llm, stt_key, clock
+        self.local = local
         self.vision_enabled = vision_enabled
         self.coaches: dict[str, Coach] = {}
         self.devices: dict[str, set[WebSocket]] = {}
@@ -125,11 +136,24 @@ class Hub:
         if sid not in self.coaches:
             st = self.get_settings(sid)
             sess = Session(scheme=dict(DEFAULT_SCHEME), level=st["level"])
-            self.coaches[sid] = Coach(sid, sess, lambda evs, sid=sid: self.emit(sid, evs), tts=self.tts,
-                                      llm=self.llm, clock=self.clock, vision_enabled=self.vision_enabled)
+            tts, llm = self.tts, self.llm
+            if self.local is not None:      # the coach asks per call which provider this session uses
+                tts = RoutedTTS(lambda sid=sid: self.providers(sid, "tts"))
+                llm = RoutedLLM(lambda sid=sid: self.providers(sid, "llm"), self._provider_failed)
+            self.coaches[sid] = Coach(sid, sess, lambda evs, sid=sid: self.emit(sid, evs), tts=tts,
+                                      llm=llm, clock=self.clock, vision_enabled=self.vision_enabled)
             if hasattr(self.coaches[sid], "on_reset"):     # SM-19: coach-side hook, if present
-                self.coaches[sid].on_reset = _reset_vision
+                self.coaches[sid].on_reset = lambda sid=sid: self._on_reset(sid)
         return self.coaches[sid]
+
+    def _on_reset(self, sid: str) -> None:
+        """"Start over" (from the web app, the phone or by voice): fresh vision state, and the
+        session is not started any more, so the web app goes back to its Start screen."""
+        _reset_vision()
+        try:
+            asyncio.get_running_loop().create_task(self.set_started(sid, False))
+        except RuntimeError:
+            self.started[sid] = False
 
     def session(self, sid: str) -> Session:
         return self.coach(sid).session
@@ -138,8 +162,49 @@ class Hub:
         return self.settings.setdefault(sid, dict(DEFAULT_SETTINGS))
 
     def voice_flags(self) -> dict:
-        return {"stt": bool(self.stt_key) or (LEGACY_SPEECH and hasattr(speech, "on_audio")),
-                "tts": self.tts is not None, "llm": self.llm is not None}
+        loc = self.local
+        return {"stt": bool(self.stt_key) or (LEGACY_SPEECH and hasattr(speech, "on_audio")) or bool(loc and loc.ok("stt")),
+                "tts": self.tts is not None or bool(loc and loc.ok("tts")),
+                "llm": self.llm is not None or bool(loc and loc.ok("llm"))}
+
+    # ------------------------------------------------------------ local / cloud models
+    def _cloud(self, kind: str):
+        return {"stt": self.stt_key or None, "tts": self.tts, "llm": self.llm}[kind]
+
+    def _local(self, kind: str):
+        loc = self.local
+        if loc is None or not loc.ok(kind):
+            return None
+        return {"stt": loc, "tts": loc.tts, "llm": loc.llm}[kind]
+
+    def providers(self, sid: str, kind: str) -> list[tuple[str, object]]:
+        """The available providers for `kind`, the session's choice first."""
+        want = self.get_settings(sid).get(kind, "local")
+        both = {"local": self._local(kind), "cloud": self._cloud(kind)}
+        order = [want, "cloud" if want == "local" else "local"]
+        return [(k, both[k]) for k in order if both[k] is not None]
+
+    def _provider_failed(self, kind: str, why: str) -> None:
+        if kind == "local" and self.local is not None:
+            self.local.mark_down("llm", why)
+
+    def providers_view(self, sid: str) -> dict:
+        """snapshot.voice.providers: what was chosen, what is in use, what is available."""
+        out = {}
+        loc = self.local
+        for kind in ("stt", "tts", "llm"):
+            order = self.providers(sid, kind)
+            cloud_ok = self._cloud(kind) is not None
+            out[kind] = {
+                "want": self.get_settings(sid).get(kind, "local"), "using": order[0][0] if order else None,
+                # configured = it is set up at all (an address / a key); ok = it works right now
+                "local": {"ok": bool(loc and loc.ok(kind)), "configured": loc is not None,
+                          "model": (loc.models if loc else LOCAL_NAMES)[kind],
+                          "note": "" if (loc and loc.ok(kind)) else (loc.note[kind] if loc else "not set up")},
+                "cloud": {"ok": cloud_ok, "configured": cloud_ok,
+                          "model": getattr(self.llm, "model", CLOUD_NAMES["llm"]) if kind == "llm" and self.llm
+                          else CLOUD_NAMES[kind], "note": "" if cloud_ok else "no API key"}}
+        return out
 
     def clients(self, sid: str) -> dict:
         now = time.monotonic()
@@ -154,7 +219,10 @@ class Hub:
         snap = c.session.snapshot()
         snap["settings"] = dict(self.get_settings(sid))
         snap["clients"] = self.clients(sid)
-        snap["voice"] = {"state": c.voice_state, **self.voice_flags()}
+        snap["voice"] = {"state": c.voice_state, **self.voice_flags(), "providers": self.providers_view(sid),
+                         "local": self.local.view() if self.local is not None else {
+                             "url": LocalModels.default_url(), "default": LocalModels.default_url(),
+                             "configured": False, "ok": False, "note": "no key configured on the server"}}
         snap["caption"] = c.caption
         snap["started"] = bool(self.started.get(sid))
         if sid in self.stats:
@@ -168,6 +236,7 @@ class Hub:
         conversation.record_events(sid, events)
         if events:
             recorder.event(sid, events)
+            recorder.mic_events(sid, events)
         snap = self.snapshot(sid)
         self.last_clients[sid] = snap["clients"]
         try:
@@ -228,11 +297,35 @@ class Hub:
         st = self.get_settings(sid)
         if st["mic"] == "off" or st["mic_source"] != side:
             return
-        if self.stt_key:
+        order = self.providers(sid, "stt")
+        if order:
+            kind = order[0][0]
             stt = self.stt.get(sid)
+            if stt is not None and getattr(stt, "provider", kind) != kind:
+                # the setting changed, or the provider in use went away: move the stream over
+                self.stt.pop(sid, None)
+                try:
+                    await stt.close()
+                except Exception:
+                    pass
+                stt = None
             if stt is None:
                 c = self.coach(sid)
-                stt = self.stt[sid] = ElevenSTT(self.stt_key, c.on_partial, c.on_final)
+
+                async def on_partial(text, c=c, kind=kind):      # raw transcripts go on the mic timeline
+                    recorder.mic_note(sid, "partial", text=text, provider=kind)
+                    await c.on_partial(text)
+
+                async def on_final(text, c=c, kind=kind):
+                    recorder.mic_note(sid, "final", text=text, provider=kind)
+                    await c.on_final(text)
+                if kind == "local":
+                    stt = LocalSTT(self.local, on_partial, on_final)
+                else:
+                    stt = ElevenSTT(self.stt_key, on_partial, on_final)
+                    stt.provider = "cloud"
+                self.stt[sid] = stt
+            recorder.mic(sid, pcm, side, getattr(stt, "provider", kind))
             await stt.feed(pcm)
         elif LEGACY_SPEECH:
             await self.legacy_events(sid, await speech.on_audio(sid, pcm) or [])
@@ -261,6 +354,7 @@ class Hub:
         await self.emit(sid, [{"type": "settings", "settings": dict(st)}])
         if changed.get("mic") == "off":
             await self._mute(sid)
+            recorder.mic_close(sid, "muted")
         if "level" in changed:
             c = self.coach(sid)
             c.session.level = st["level"]
@@ -279,6 +373,25 @@ class Hub:
         if getattr(c, "hearing_since", None) is not None:
             c.hearing_since = None
             await c._voice()
+
+    async def set_local_url(self, sid: str, url: str) -> list[dict]:
+        if self.local is None:
+            ev = [{"type": "warning", "message": "Local models are not set up on this server (no key)."}]
+        elif not await self.local.set_url(url):
+            ev = [{"type": "warning", "message": "That address is not a plain http(s) URL."}]
+        else:
+            for stt_sid, stt in list(self.stt.items()):      # streams to the old address: reopen on next audio
+                if getattr(stt, "provider", "") == "local":
+                    self.stt.pop(stt_sid, None)
+                    try:
+                        await stt.close()
+                    except Exception:
+                        pass
+            for other in set(self.viewers) | {sid}:
+                await self.emit(other, [])
+            return []
+        await self.emit(sid, ev)
+        return ev
 
     async def set_started(self, sid: str, on: bool) -> bool:
         """Start / stop is shared: pressing Start on the phone starts the web app and the other
@@ -305,9 +418,11 @@ def _make_hub() -> Hub:
     el, oa = env("ELEVENLABS_API_KEY"), env("OPENAI_API_KEY")
     tts = ElevenTTS(el) if el else (PluginTTS(speech) if LEGACY_SPEECH else None)
     llm = OpenAILLM(oa) if oa else None
-    log.info("Voice: STT %s, TTS %s, LLM %s", "elevenlabs" if el else ("plug-in" if LEGACY_SPEECH else "off"),
+    local = LocalModels.from_env()
+    log.info("Cloud voice: STT %s, TTS %s, LLM %s", "elevenlabs" if el else ("plug-in" if LEGACY_SPEECH else "off"),
              "elevenlabs" if el else ("plug-in" if LEGACY_SPEECH else "off"), llm.model if llm else "off")
-    return Hub(tts=tts, llm=llm, stt_key=el, vision_enabled=not isinstance(vision, NullVision))
+    log.info("Local models: %s", (local.url or "address from CUBEVISION_LOCAL_URL_CMD") if local else "not set up")
+    return Hub(tts=tts, llm=llm, stt_key=el, vision_enabled=not isinstance(vision, NullVision), local=local)
 
 
 hub = _make_hub()
@@ -318,6 +433,11 @@ if hasattr(speech, "attach"):
 @asynccontextmanager
 async def lifespan(_app):
     tasks = [asyncio.create_task(hub.ticker()), asyncio.create_task(frame_stats_logger())]
+    if hub.local is not None:
+        async def providers_changed():          # a local model came up or went away: tell the viewers
+            for sid in list(hub.viewers):
+                await hub.emit(sid, [])
+        tasks.append(asyncio.create_task(hub.local.watch(providers_changed)))
     log.info("Frame pipeline: %s; vision on a dedicated thread, torch threads %s", FRAME_PIPELINE, _torch_threads())
     try:
         yield
@@ -327,6 +447,44 @@ async def lifespan(_app):
 
 
 app = FastAPI(title="CubeVision", lifespan=lifespan)
+
+# ------------------------------------------------------------------ authentication
+# CUBEVISION_AUTH_TOKEN set: every HTTP route and both WebSockets need it, as
+# `Authorization: Bearer <token>` or `?token=<token>` (WebSockets and <img> URLs cannot set
+# headers). Open without one: /health and /api/auth (lets a client find out whether it needs a
+# token and whether the one it has is right). Not set: everything is open (development on a LAN).
+AUTH_TOKEN = env("CUBEVISION_AUTH_TOKEN")
+AUTH_OPEN = ("/health", "/api/auth")
+if not AUTH_TOKEN:
+    log.warning("CUBEVISION_AUTH_TOKEN is not set: the API, camera frames and diagnostics are open to "
+                "anyone who can reach this server")
+
+
+def token_ok(headers, query) -> bool:
+    if not AUTH_TOKEN:
+        return True
+    auth = headers.get("authorization", "")
+    given = auth[7:].strip() if auth.lower().startswith("bearer ") else (query.get("token") or "")
+    return bool(given) and hmac.compare_digest(given.encode(), AUTH_TOKEN.encode())
+
+
+@app.middleware("http")
+async def require_token(request: Request, call_next):
+    if (AUTH_TOKEN and request.method != "OPTIONS" and request.url.path not in AUTH_OPEN
+            and not token_ok(request.headers, request.query_params)):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    return await call_next(request)
+
+
+@app.get("/health")
+async def health():
+    return {"ok": True}
+
+
+@app.get("/api/auth")
+async def get_auth(request: Request):
+    return {"required": bool(AUTH_TOKEN), "ok": token_ok(request.headers, request.query_params)}
+
 # The Nuxt web app (frontend/, port 3000) calls the REST API from another origin.
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
@@ -678,10 +836,13 @@ async def handle_command(sid: str, msg: dict, ws: WebSocket | None = None) -> li
     if t in ("start", "stop"):
         await hub.set_started(sid, t == "start")
         return []
+    if t == "local":            # the address of the local models gateway, for every session, now
+        return await hub.set_local_url(sid, str(msg.get("url") or ""))
     if t == "settings":
         await hub.set_settings(sid, {k: v for k, v in msg.items() if k != "type"})
         return []
     if t in ("speech_started", "speech_ended"):
+        recorder.mic_note(sid, "coach_" + t[7:], id=msg.get("id"))      # when the line really played
         await c.ack(t, msg.get("id"))
         return []
     if t == "command":
@@ -760,6 +921,9 @@ async def _client_loop(ws: WebSocket, session: str, side: str):
 
 @app.websocket("/ws/device")
 async def ws_device(ws: WebSocket, session: str = "default"):
+    if not token_ok(ws.headers, ws.query_params):
+        await ws.close(code=4401)
+        return
     await ws.accept()
     hub.devices.setdefault(session, set()).add(ws)
     log.info("device connected to session %s", session)
@@ -779,6 +943,9 @@ async def ws_device(ws: WebSocket, session: str = "default"):
 @app.websocket("/ws/viewer")
 async def ws_viewer(ws: WebSocket, session: str = "default"):
     """The web app. May stream its own mic up as binary 0x02 + PCM16 mono 16 kHz."""
+    if not token_ok(ws.headers, ws.query_params):
+        await ws.close(code=4401)
+        return
     await ws.accept()
     hub.viewers.setdefault(session, set()).add(ws)
     if ws.query_params.get("audio") == "1":
@@ -883,6 +1050,17 @@ async def vision_debug():
     if not jpg:
         return Response(status_code=204)
     return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+class LocalIn(BaseModel):
+    url: str = ""
+
+
+@app.post("/api/local")
+async def post_local(body: LocalIn, session: str = "default"):
+    """Change the address of the local models gateway ("" = default)."""
+    ev = await hub.set_local_url(session, body.url)
+    return {"ok": not ev, "local": hub.snapshot(session)["voice"]["local"]}
 
 
 @app.get("/api/diag")

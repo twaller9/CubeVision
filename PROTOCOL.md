@@ -15,17 +15,27 @@ from at any time) or in an **event** (something that just happened, used for ani
 Cube states are 54 characters, faces in `U R F D L B` order, 9 stickers each, row-major
 (see `cube.py`); colours `W Y R O G B`, `?` = not seen yet.
 
+## Authentication
+
+When the server has `CUBEVISION_AUTH_TOKEN` set, every HTTP route and both WebSockets need it:
+`Authorization: Bearer <token>`, or `?token=<token>` where headers cannot be set (WebSocket URLs
+from a browser or the phone, `<img>` URLs). Without it HTTP answers `401 {"error": "unauthorized"}`
+and a WebSocket handshake is refused. Open without a token: `GET /health` and `GET /api/auth`, which
+returns `{"required": bool, "ok": bool}` (`ok` = the token sent with that request is valid) so a
+client can find out whether to ask for one. With no token configured everything is open.
+
 ## Settings (per session, changed from the web page or the phone)
 
 ```json
-{"voice_output": "web", "mic_source": "glasses", "level": "2look", "mic": "on"}
+{"voice_output": "web", "mic_source": "glasses", "level": "full", "mic": "on", "stt": "local", "tts": "local", "llm": "local"}
 ```
 
 | key | values | default | meaning |
 |---|---|---|---|
 | `voice_output` | `web` \| `glasses` | `web` | Which client plays the coach's voice. Only that side gets `audio_b64`. |
 | `mic_source` | `glasses` \| `web` | `glasses` | Which client's `0x02` mic audio is fed to speech-to-text. Audio from the other side is dropped. |
-| `level` | `2look` \| `full` | `2look` | Last-layer method. |
+| `level` | `2look` \| `full` | `full` | Last-layer method: `full` = one step for the top face and one to finish (full OLL + PLL), `2look` = two shorter steps each. |
+| `stt`, `tts`, `llm` | `local` \| `cloud` | `local` | Which model does speech-to-text, the voice and the answers: `local` = our own GPU machine (Parakeet-TDT 0.6B v2, Kokoro-82M, Qwen 3.5 9B behind `speech/cubespeech/gateway.py`), `cloud` = ElevenLabs Scribe, ElevenLabs TTS, OpenAI. When the chosen one is unavailable the other is used; `snapshot.voice.providers` says which. |
 | `mic` | `on` \| `off` | `on` | `off` = muted: mic audio from both sides is dropped and speech-to-text is closed, so the coach just talks one-way. Clients stop capturing while it is off. |
 
 ## Snapshot
@@ -37,12 +47,16 @@ Cube states are 54 characters, faces in `U R F D L B` order, 9 stickers each, ro
                                     // While solving/solved: the SOLVING frame (how the user holds it).
   "faces_seen": ["W","G"], "missing": ["Y","R","O","B"],
   "stickers_known": 23,             // 0..54
-  "settings": {"voice_output": "web", "mic_source": "glasses", "level": "2look", "mic": "on"},
+  "settings": {"voice_output": "web", "mic_source": "glasses", "level": "full", "mic": "on", "stt": "local", "tts": "local", "llm": "local"},
   "started": false,                 // Start was pressed on the phone or the web app (shared)
   "clients": {"device": true, "camera": true, "device_mic": true, "viewers": 1},
                                     // camera = a frame arrived in the last 2 s
   "voice": {"state": "idle",        // idle | hearing | thinking | speaking
-            "stt": true, "tts": true, "llm": true},   // which services are configured
+            "stt": true, "tts": true, "llm": true,    // some provider works for this
+            "providers": {"stt": {"want": "local", "using": "local",   // using: local | cloud | null
+                                  "local": {"ok": true, "configured": true, "model": "Parakeet-TDT 0.6B v2", "note": ""},
+                                  "cloud": {"ok": true, "configured": true, "model": "ElevenLabs Scribe", "note": ""}},
+                          "tts": {…}, "llm": {…}}},   // note: short reason when ok is false ("unreachable", "no API key")
   "caption": "Turn the side with the blue centre clockwise.",   // last coach line (text of last speech)
 
   // solving / solved only
@@ -117,6 +131,7 @@ JSON:
 |---|---|---|---|
 | `hello` | `device`, `app_version`, `caps` | device | `caps` ⊇ `["speech","stop_audio","settings"]` for v2 relays |
 | `settings` | any of the settings keys | any | change settings |
+| `local` | `url` | viewer | set the address of the local models gateway for every session, now, without a restart (`""` = the default). Kept across restarts. The result shows in `snapshot.voice.local` = `{"url", "default", "configured", "ok", "note"}`; a URL that is not a plain http(s) address gets a `warning` event. Also `POST /api/local {"url"}`. |
 | `start` / `stop` | | any | shared Start (idempotent; only a change is broadcast). The phone sends `start` when it begins streaming and `stop` when it releases the glasses. |
 | `speech_started` / `speech_ended` | `id` | whichever client plays audio | playback boundaries, used for barge-in and pacing |
 | `command` | `action`: `next` \| `back` \| `repeat` \| `rescan` \| `reset` | any | same as saying it |

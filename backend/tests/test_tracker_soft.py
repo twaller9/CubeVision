@@ -150,3 +150,66 @@ def test_reread_far_from_the_old_cube_waits_for_the_full_scan():
         if s.phase == "solving":
             break
     assert s.phase == "solving" and s.scanned_state is not None
+
+
+def _to_last_layer(seed):
+    rng = random.Random(seed)
+    s, real = solving(coloured([rng.choice(FACE_TURNS) for _ in range(20)]), level="full")
+    ll = next(i for i, st in enumerate(s.solution.steps) if st.phase == "pll")
+    target = s.step_ends[ll - 1]
+    guard = 0
+    while s.pos < target:
+        real = apply(real, s.next_move()[0])
+        for _ in range(80):
+            guard += 1
+            if "progress" in kinds(s.on_frame(noisy_views(real, rng, p_sticker=0.02))):
+                break
+        assert guard < 8000 and not s.undo
+    return s, real, rng
+
+
+def test_user_who_finishes_the_last_step_alone_is_caught_up_with():
+    """They know the algorithm and do the whole last step (a dozen turns) without waiting for the
+    coach, then hold the finished cube up. Real case: the tracker sat on the step's first move."""
+    for seed in (11, 12, 13):
+        s, real, rng = _to_last_layer(seed)
+        left = len(s.flat) - s.pos
+        if left < 6:
+            continue
+        final = s.states[-1]
+        got = []
+        for n in range(120):                                   # the finished cube, seen from all round
+            got += kinds(s.on_frame(noisy_views(final, rng, p_sticker=0.04)))
+            if s.phase == "solved":
+                break
+        assert s.phase == "solved" and "lost" not in got and "off_track" not in got, (seed, left, got)
+        assert n < 60, (seed, n)                               # within a few seconds, not after a long wait
+
+
+def test_finished_cube_shown_from_one_side_only_is_still_recognised_but_needs_more_looks():
+    s, real, rng = _to_last_layer(14)
+    final = s.states[-1]
+    cur = s.actual_state()
+    # a side whose top row differs between where we think we are and the finished cube
+    side = next(f for i, f in enumerate(FACES) if cur[i * 9:i * 9 + 9] != final[i * 9:i * 9 + 9] and f not in "UD")
+    n_solved = None
+    for n in range(200):
+        s.on_frame([FaceObservation.from_dict(observation_of(final, side, rng.randrange(4)))])
+        if s.phase == "solved":
+            n_solved = n
+            break
+    assert n_solved is not None and n_solved >= 20            # one side alone: only after many consistent views
+
+
+def test_no_run_ahead_from_a_few_lucky_views():
+    s, real, rng = _to_last_layer(15)
+    final = s.states[-1]
+    cur = s.actual_state()
+    side = next(f for i, f in enumerate(FACES) if cur[i * 9:i * 9 + 9] != final[i * 9:i * 9 + 9] and f not in "UD")
+    for _ in range(40):
+        # mostly the real cube; now and then one view that happens to look finished
+        views = noisy_views(real, rng, p_sticker=0.04)
+        if rng.random() < 0.1:
+            views.append(FaceObservation.from_dict(observation_of(final, side, rng.randrange(4))))
+        s.on_frame(views)
+    assert s.phase == "solving" and s.actual_state() == real

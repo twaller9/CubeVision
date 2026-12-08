@@ -35,7 +35,16 @@ SUPPORT_VIEWS = 3        # views that must support it (one more for a wrong turn
 FINISH_VIEWS = 5         # views (of at least two different sides) before the last move counts as done
 AMBIGUOUS_NATS = 3.0     # the best alternative must beat the next one by this, else wait
 ADVANCE_PRIOR = 0.5      # cost of the next plan move assumed done
-ADVANCE_PRIOR_MORE = 2.0 # ...and of every further one (several moves between two looks is unusual)
+ADVANCE_PRIOR_MORE = 2.0 # ...and of every further one (several moves between two looks is unusual),
+ADVANCE_PRIOR_CAP = 4    # ...up to this many: beyond that it is "they ran ahead", however far
+SKIP_MOVES = 5           # a jump of at least this many moves at once needs stronger proof:
+SKIP_MARGIN = 14.0       # ...a wider margin,
+SKIP_VIEWS = 6           # ...more supporting views,
+SKIP_FACES = 2           # ...of at least this many different sides
+LONG_VIEWS = 64          # ...judged over this many views (about four seconds), not just the last second.
+SKIP_ONE_FACE_VIEWS = 24 # Or, when only one side is being shown: this many views of it supporting the jump,
+SKIP_ONE_FACE_MARGIN = 30.0   # ...by this margin in total,
+SKIP_MAX_AGAINST = 2     # ...with at most this many views anywhere that prefer the old cube
 RECENT_VIEWS = 6         # the newest views must fit the new cube in absolute terms, not just better:
 RECENT_MAX_BAD = 0.34    # ...at most this share of them may disagree with it
 WRONG_PRIOR = 5.0        # cost per wrong turn assumed
@@ -53,7 +62,8 @@ NEAR_PRIOR = 3.0         # cost per turn away from the old cube
 NEAR_MAX_BAD = 0.15      # share of views allowed to disagree with it
 NEAR_FACE_BAD = 0.34     # ...and of the views of any one side (a missed turn shows up as one side that never fits)
 SCAN_STUCK_SECS = 8.0    # every side seen but no confident read for this long -> scan_error nudge
-LOOKAHEAD = 6            # how many moves ahead the user may get before we notice
+LOOKAHEAD = 80           # plan moves ahead that are considered: the whole rest of the plan (someone
+                         # who knows an algorithm does a whole step, or the rest of the solve, in one go)
 MAX_UNDO = 3             # more wrong turns than this: re-plan from where the cube is instead
 PHASE_ORDER = ("cross", "f2l", "oll", "pll")   # breakdown rows; the final turn counts as "pll" (Finish)
 
@@ -246,6 +256,7 @@ class Session:
     scanned_state: str | None = None  # last cube read by the scan (scan frame)
     scan_stuck: float | None = None  # since when every side was seen without a confident read
     window: list = field(default_factory=list)   # recent face views as soft evidence (_View)
+    long: list = field(default_factory=list)     # a longer history of them, for "the user ran ahead"
     poor_frames: int = 0             # frames in a row the believed cube explains badly
     lost_state: str | None = None    # the cube believed in when track was lost (re-read shortcut)
     _frame_no: int = 0
@@ -399,7 +410,7 @@ class Session:
         self.stats.step_t0, self.stats.step_moves = None, 0
         self.resuming = self.phase == "solving"
         self.lost_state = self.actual_state() if self.resuming and self.solution and self.states else None
-        self._lost_frames, self.window, self.poor_frames = 0, [], 0
+        self._lost_frames, self.window, self.long, self.poor_frames = 0, [], [], 0
         self.phase = "scanning"
         self.solution, self.states, self.step_ends, self.pos, self.undo = None, [], [], 0, []
         self.cur_step, self.misses, self.recent = 0, 0, []
@@ -463,7 +474,7 @@ class Session:
                 self.states.append(apply(self.states[-1], m))
             self.step_ends.append(len(self.states) - 1)
         self.pos, self.undo, self.cur_step, self.misses, self.recent = 0, [], 0, 0, []
-        self.window, self.poor_frames, self.lost_state, self._cand_key = [], 0, None, None
+        self.window, self.long, self.poor_frames, self.lost_state, self._cand_key = [], [], 0, None, None
         self.solve_reason = reason
         self.resuming = False
         self.phase = "solving"
@@ -604,6 +615,7 @@ class Session:
         self._frame_no += 1
         recs = [_View(o, self._frame_no) for o in observations]
         self.window = (self.window + recs)[-WINDOW_VIEWS:]
+        self.long = (self.long + recs)[-LONG_VIEWS:]
         wide = self.poor_frames >= WIDE_AFTER and self._frame_no % WIDE_EVERY == 0
         cs = self._candidates(wide)                      # index 0 = the cube we believe in
         fits = [r.fit_set(cs) for r in self.window]      # per view, (candidates,)
@@ -619,21 +631,30 @@ class Session:
             sup = [r for r, v in zip(self.window, fits) if v[b] - v[0] >= SUPPORT_NATS]
             runner = max((float(gain[i]) for i in order if i not in (0, b)), default=-1e9)
             finishing = kind == "advance" and self.pos + a >= len(self.flat) and not self.undo[a:]
-            far = (a if kind == "advance" else a + len(wrong)) >= 3          # a big jump needs more
+            jump = a if kind == "advance" else a + len(wrong)
+            far = jump >= 3                                                  # a big jump needs more
             need_views = FINISH_VIEWS if finishing or far else SUPPORT_VIEWS + (1 if kind == "wrong" else 0)
             need_faces = 2 if finishing or far else 1
             need = SWITCH_MARGIN + (WRONG_EXTRA if kind == "wrong" else 0.0)
+            if jump >= SKIP_MOVES:                                           # they ran ahead by themselves
+                need, need_views, need_faces = max(need, SKIP_MARGIN), SKIP_VIEWS, SKIP_FACES
             recent = list(zip(self.window, fits))[-RECENT_VIEWS:]
             bad = sum(1 for r, v in recent if r.best - float(v[b]) > DISAGREE_NATS)
             if (gain[b] >= need and len(sup) >= need_views and bad <= RECENT_MAX_BAD * len(recent)
                     and len({r.centre for r in sup}) >= need_faces and gain[b] - runner >= AMBIGUOUS_NATS):
                 # keep only the views that fit the new cube at least as well as the old one
                 self.window = [r for r, v in zip(self.window, fits) if v[b] >= v[0]]
+                self.long = list(self.window)
                 self.poor_frames = 0
                 self.misses, self.recent = 0, []
                 if kind == "advance":
                     return self._advance(a)
                 return self._went_wrong(a, wrong)
+        skip = self._ran_ahead(cs) if recs else None
+        if skip is not None:
+            self.window, self.long, self.poor_frames = [], [], 0
+            self.misses, self.recent = 0, []
+            return self._advance(skip)
         # nothing changed (as far as we can tell). Is the cube we believe in still what we see?
         if recs:
             bad = sum(1 for r in recs if r.best - float(r.fit_set(cs)[0]) > DISAGREE_NATS)
@@ -645,6 +666,35 @@ class Session:
         if self.poor_frames >= LOST_AFTER:
             return self.rescan("lost")
         return []
+
+    def _ran_ahead(self, cs: "_CandSet") -> int | None:
+        """Did the user run far ahead in the plan by themselves (a whole algorithm, the rest of the
+        solve)? Then the cube sits still at a later plan position and often only one side is being
+        shown, so this is judged over the longer view history: -> plan moves done, or None."""
+        idx = [i for i, m in enumerate(cs.meta) if m[0] == "advance" and m[1] >= SKIP_MOVES]
+        if not idx or len(self.long) < SKIP_VIEWS:
+            return None
+        fits = np.array([r.fit_set(cs) for r in self.long])            # (views, candidates)
+        diff = fits[:, idx] - fits[:, [0]]                              # each view: candidate vs believed cube
+        gain = diff.sum(0) + cs.prior[idx]
+        k = int(np.argmax(gain))
+        b, d = idx[k], diff[:, k]
+        others = np.delete(gain, k)
+        if others.size and gain[k] - float(others.max()) < AMBIGUOUS_NATS:
+            return None                                                 # two later positions fit alike: wait
+        sup = [r for r, v in zip(self.long, d) if v >= SUPPORT_NATS]
+        against = int((d <= -SUPPORT_NATS).sum())
+        recent = fits[-RECENT_VIEWS:, b]
+        bad = sum(1 for r, v in zip(self.long[-RECENT_VIEWS:], recent) if r.best - float(v) > DISAGREE_NATS)
+        if bad > RECENT_MAX_BAD * len(recent):
+            return None
+        faces = {r.centre for r in sup}
+        two_sides = gain[k] >= SKIP_MARGIN and len(sup) >= SKIP_VIEWS and len(faces) >= SKIP_FACES
+        one_side = (gain[k] >= SKIP_ONE_FACE_MARGIN and len(sup) >= SKIP_ONE_FACE_VIEWS
+                    and against <= SKIP_MAX_AGAINST)
+        if (two_sides and against <= max(SKIP_MAX_AGAINST, len(sup) // 4)) or one_side:
+            return cs.meta[b][1]
+        return None
 
     def _candidates(self, wide: bool) -> _CandSet:
         """The believed cube (index 0) and the cubes near it, each with a log prior and what it
@@ -663,7 +713,7 @@ class Session:
         st = cur
         for j, (m, _) in enumerate(self._future()[:LOOKAHEAD], 1):
             st = apply(st, m)
-            put(st, -ADVANCE_PRIOR - ADVANCE_PRIOR_MORE * (j - 1), "advance", j, None)
+            put(st, -ADVANCE_PRIOR - ADVANCE_PRIOR_MORE * (min(j, ADVANCE_PRIOR_CAP) - 1), "advance", j, None)
         flat = self.flat
         bases = [(cur, 0)] if self.undo else [
             (self.states[self.pos + k], k) for k in range(3) if self.pos + k <= len(flat)]

@@ -28,7 +28,14 @@ const DEFAULT_FPS = 15;
 function statsUrl(wsUrl: string): string | null {
   const m = wsUrl.match(/^(wss?):\/\/([^/?#]+)[^?#]*(?:\?(?:.*&)?session=([^&#]+))?/i);
   if (!m) return null;
-  return `${m[1].toLowerCase() === 'wss' ? 'https' : 'http'}://${m[2]}/api/${m[3] ?? 'default'}/stats`;
+  const token = wsUrl.match(/[?&]token=([^&#]+)/);
+  return `${m[1].toLowerCase() === 'wss' ? 'https' : 'http'}://${m[2]}/api/${m[3] ?? 'default'}/stats` +
+    (token ? `?token=${token[1]}` : '');
+}
+
+/** The server URL without its access token (the token has its own field and is never shown). */
+function withoutToken(url: string): string {
+  return url.replace(/([?&])token=[^&#]*&?/, '$1').replace(/[?&]$/, '');
 }
 
 type ServerStats = { received_fps: number; processed_fps: number; dropped_fps: number; ms: Record<string, { p50: number | null }> };
@@ -63,7 +70,7 @@ function normaliseServerUrl(input: string): string | null {
 
 /** Short form for display: host:port only. */
 function shortUrl(url: string): string {
-  return url.replace(/^wss?:\/\//, '').replace(/\/ws\/device\?session=default$/, '');
+  return withoutToken(url).replace(/^wss?:\/\//, '').replace(/\/ws\/device\?session=default$/, '');
 }
 
 type PermResult = 'granted' | 'denied' | 'blocked';
@@ -99,6 +106,7 @@ function readPref(key: string): string | null {
 
 export default function App() {
   const [urlInput, setUrlInput] = useState(() => shortUrl(readPref('serverUrl') ?? ''));
+  const [tokenInput, setTokenInput] = useState(() => readPref('serverToken') ?? '');
   const [server, setServer] = useState({ connected: false, status: '' });
   const [registration, setRegistration] = useState('UNAVAILABLE');
   const [stream, setStream] = useState('STOPPED');
@@ -245,8 +253,12 @@ export default function App() {
       return;
     }
     setUrlInput(shortUrl(url));
-    CubeGlasses.setPref('serverUrl', url);
-    CubeGlasses.connect(url);
+    // a server with authentication wants its token on the socket URL
+    const token = tokenInput.trim();
+    const full = withoutToken(url) + (token ? `&token=${encodeURIComponent(token)}` : '');
+    CubeGlasses.setPref('serverToken', token);
+    CubeGlasses.setPref('serverUrl', full);
+    CubeGlasses.connect(full);
   }
 
   async function start(q: VideoQuality = quality): Promise<boolean> {
@@ -273,6 +285,13 @@ export default function App() {
   }
 
   /** The user tapped "Release glasses": stop and tell the server. */
+  /** Unlink: tell the server we stopped (the web app returns to its Start screen), stop, unlink. */
+  async function unlinkTapped() {
+    CubeGlasses.send(JSON.stringify({ type: 'stop' }));
+    if (streaming) await stop();
+    CubeGlasses.startUnregistration();
+  }
+
   async function releaseTapped() {
     CubeGlasses.send(JSON.stringify({ type: 'stop' }));
     await stop();
@@ -365,6 +384,20 @@ export default function App() {
             placeholderTextColor={C.faint}
           />
           <Button label={server.connected ? 'Reconnect' : 'Connect'} onPress={connectServer} />
+        </View>
+        <View style={styles.urlRow}>
+          <TextInput
+            style={styles.input}
+            value={tokenInput}
+            onChangeText={setTokenInput}
+            onSubmitEditing={connectServer}
+            autoCapitalize="none"
+            autoCorrect={false}
+            secureTextEntry
+            returnKeyType="go"
+            placeholder="Access token (if the server asks for one)"
+            placeholderTextColor={C.faint}
+          />
         </View>
         {!server.connected && !!server.status && <Text style={styles.hint}>{server.status}</Text>}
 
@@ -517,7 +550,7 @@ export default function App() {
             </Row>
             {registered && (
               <Row label="Glasses linked">
-                <Button small label="Unlink" onPress={() => CubeGlasses.startUnregistration()} />
+                <Button small label="Unlink" onPress={unlinkTapped} />
               </Row>
             )}
           </View>

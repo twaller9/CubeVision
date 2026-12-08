@@ -1,0 +1,33 @@
+# CubeVision: backend (API + WebSockets + vision on CPU) and the web app.
+# Speech-to-text, the voice and the language model are remote: local models behind the gateway
+# on the GPU machine (CUBEVISION_LOCAL_*) and/or ElevenLabs + OpenAI. See README "Local models".
+services:
+  backend:
+    build: ./backend
+    restart: unless-stopped
+    environment:
+      CUBEVISION_AUTH_TOKEN: ${CUBEVISION_AUTH_TOKEN:?set CUBEVISION_AUTH_TOKEN (the shared secret the web app and the phone must present)}
+      CUBEVISION_LOCAL_KEY: ${CUBEVISION_LOCAL_KEY:-}       # the models gateway's bearer key (no key = cloud only)
+      CUBEVISION_LOCAL_URL: ${CUBEVISION_LOCAL_URL:-}       # optional: overrides the built-in default address of the
+                                                            # gateway; it can also be changed in the web app's settings
+      ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-}           # cloud STT + TTS (fallback / choice)
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}                   # cloud LLM (fallback / choice)
+      CUBEVISION_TORCH_THREADS: ${CUBEVISION_TORCH_THREADS:-6}
+      CUBEVISION_DIAG: ${CUBEVISION_DIAG:-all}              # off | scan | all (records frames + mic audio to /data)
+    volumes:
+      - cubevision-models:/models:ro      # det.pt, pose.pt, colour.pt (copy backend/models/cpu/* here)
+      - cubevision-data:/data             # diagnostics, conversations
+    ports:
+      - "8000"
+
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    environment:
+      NUXT_PUBLIC_BACKEND_WS: ${NUXT_PUBLIC_BACKEND_WS:-}   # wss://<public host of the backend>
+    ports:
+      - "3000"
+
+volumes:
+  cubevision-models:
+  cubevision-data:

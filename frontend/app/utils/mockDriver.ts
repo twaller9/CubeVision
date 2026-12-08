@@ -6,7 +6,7 @@
 // window.__cvMock exposes the driver for scripted screenshots.
 
 import { applyMoves, invertAlg, invertMove, layerStickers, parseMove } from './cubeModel'
-import type { Breakdown, ClientMessage, NextMove, ServerEvent, Settings, SimAction, Snapshot, Step, StepPhase, Utterance, ViewerMessage, VoiceState } from './protocol'
+import type { Breakdown, ClientMessage, LocalModels, ModelKind, ModelSide, NextMove, ProviderSide, Providers, ServerEvent, Settings, SimAction, Snapshot, Step, StepPhase, Utterance, ViewerMessage, VoiceState } from './protocol'
 
 // Solving frame colour scheme: yellow top, green front, orange right (white cross on the bottom).
 const SOLVED = 'Y'.repeat(9) + 'O'.repeat(9) + 'G'.repeat(9) + 'W'.repeat(9) + 'R'.repeat(9) + 'B'.repeat(9)
@@ -57,7 +57,56 @@ function beepWav(ms: number) {
 export function createMockDriver(emit: Emit) {
   const params = new URLSearchParams(location.search)
   let auto = params.get('auto') !== '0'
-  const settings: Settings = { voice_output: 'web', mic_source: 'glasses', level: '2look', mic: 'on' }
+  const settings: Settings = { voice_output: 'web', mic_source: 'glasses', level: 'full', mic: 'on', stt: 'local', tts: 'local', llm: 'local' }
+  // What each provider can do. Local TTS is down, so with the default "local" the TTS row shows
+  // a fallback to cloud. Change with window.__cvMock.setProvider('llm', 'cloud', { configured: false, ok: false, model: '' }).
+  const providerSides: Record<ModelKind, Record<ModelSide, ProviderSide>> = {
+    stt: { local: { ok: true, model: 'Parakeet-TDT 0.6B v2', note: '' }, cloud: { ok: true, model: 'ElevenLabs Scribe', note: '' } },
+    tts: { local: { ok: false, model: 'Kokoro-82M', note: 'unreachable' }, cloud: { ok: true, model: 'ElevenLabs Flash v2.5', note: '' } },
+    llm: { local: { ok: true, model: 'Qwen 3.5 9B', note: '' }, cloud: { ok: true, model: 'gpt-6-luna', note: '' } },
+  }
+  // The local models' address ({"type":"local"}): any address containing "down" is unreachable,
+  // one containing "bad" is refused with a `warning`,
+  // which takes every local side down with it. window.__cvMock.setLocal({ configured: false }).
+  const LOCAL_DEFAULT = 'https://cube-models-demo.trycloudflare.com'
+  const local: LocalModels = { url: LOCAL_DEFAULT, default: LOCAL_DEFAULT, configured: true, ok: true, note: '' }
+  let localTimer: ReturnType<typeof setTimeout> | undefined
+  function sides(k: ModelKind): Record<ModelSide, ProviderSide> {
+    const s = providerSides[k]
+    const reach = local.configured && local.ok
+    return {
+      local: reach ? { ...s.local } : { ...s.local, ok: false, note: local.configured ? local.note || 'unreachable' : 'no key', configured: local.configured },
+      cloud: { ...s.cloud },
+    }
+  }
+  function providers(): Providers {
+    const out: Providers = {}
+    for (const k of ['stt', 'tts', 'llm'] as const) {
+      const want = settings[k]
+      const other: ModelSide = want === 'local' ? 'cloud' : 'local'
+      const s = sides(k)
+      out[k] = { want, using: s[want].ok ? want : s[other].ok ? other : null, local: s.local, cloud: s.cloud }
+    }
+    return out
+  }
+  function setLocalUrl(raw: string) {
+    const url = raw.trim().replace(/\/+$/, '') || local.default
+    let good = false
+    try { const u = new URL(url); good = (u.protocol === 'http:' || u.protocol === 'https:') && !!u.hostname } catch { /* bad */ }
+    if (url.includes('bad')) good = false // to exercise the server's `warning` answer
+    if (!good || !local.configured) {
+      send([{ type: 'warning', message: local.configured ? `Not a usable address: ${raw}` : 'No key configured for the local models' }])
+      return
+    }
+    clearTimeout(localTimer)
+    // the real server switches at once and answers after re-checking the gateway
+    localTimer = setTimeout(() => {
+      local.url = url
+      local.ok = !url.includes('down')
+      local.note = local.ok ? '' : 'unreachable'
+      send([])
+    }, 1400)
+  }
   let started = false
   let phase: Snapshot['phase'] = 'scanning'
   let solving = SOLVED // solving frame
@@ -106,7 +155,7 @@ export function createMockDriver(emit: Emit) {
       settings: { ...settings },
       clients: { device: true, camera: true, device_mic: settings.mic === 'on', viewers: 1 },
       started,
-      voice: { state: voice, stt: true, tts: true, llm: true },
+      voice: { state: voice, ...Object.fromEntries((['stt', 'tts', 'llm'] as const).map(k => [k, sides(k).local.ok || sides(k).cloud.ok])), providers: providers(), local: { ...local } },
       caption,
       orientation: scanning ? null : { top: 'Y', front: 'G', bottom: 'W', right: 'O', rotation_from_scan: scanRotation },
       steps: scanning ? [] : steps.map(s => ({ ...s })),
@@ -347,6 +396,7 @@ export function createMockDriver(emit: Emit) {
           break
         case 'reset': reset(); schedule(1000); break
         case 'say': answer(msg.text); break
+        case 'local': setLocalUrl(msg.url); break
         default: break // speech_started / speech_ended
       }
     },
@@ -358,7 +408,7 @@ export function createMockDriver(emit: Emit) {
       else if (action === 'rescan') { drop(); schedule(600) }
       if (phase === 'scanning' && !auto) { while (phase === 'scanning') scanTick() }
     },
-    close() { clearTimeout(timer); clearTimeout(voiceTimer) },
+    close() { clearTimeout(timer); clearTimeout(voiceTimer); clearTimeout(localTimer) },
     // for scripted screenshots
     pause() { paused = true; clearTimeout(timer) },
     resume() { paused = false; schedule(100) },
@@ -372,6 +422,14 @@ export function createMockDriver(emit: Emit) {
     state: () => ({ phase, moveIndex, step: currentStep(), next: next() }),
     received: () => [...received],
     stopAudio: () => send([{ type: 'stop_audio', reason: 'barge_in' }]),
+    setProvider(kind: ModelKind, side: ModelSide, patch: Partial<ProviderSide>) {
+      Object.assign(providerSides[kind][side], patch)
+      send([])
+    },
+    setLocal(patch: Partial<LocalModels>) {
+      Object.assign(local, patch)
+      send([])
+    },
   }
   ;(window as unknown as { __cvMock: typeof driver }).__cvMock = driver
   return driver

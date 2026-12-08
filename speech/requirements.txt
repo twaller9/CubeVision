@@ -1,8 +1,9 @@
 # Python 3.12 (NeMo does not support 3.14 yet). Install with:
 #   uv venv --python 3.12 .venv
 #   uv pip install --python .venv/bin/python --index-strategy unsafe-best-match \
-#       --extra-index-url https://download.pytorch.org/whl/cu128 -r requirements.txt
-torch>=2.7          # cu128 wheels needed for RTX 50-series (sm_120)
+#       --extra-index-url https://download.pytorch.org/whl/cu132 -r requirements.txt
+# (cu128 or newer wheels are needed for RTX 50-series cards)
+torch>=2.7
 torchaudio
 nemo_toolkit[asr]>=2.4
 kokoro>=0.9.4
@@ -11,3 +12,5 @@ soundfile
 numpy
 fastapi>=0.115
 uvicorn[standard]>=0.30
+httpx>=0.27
+websockets>=13

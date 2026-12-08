@@ -580,7 +580,8 @@ def test_audio_only_to_selected_output_and_mic_gating():
         assert "audio_b64" in view.sent[-1]["events"][0] and "audio_b64" not in dev.sent[-1]
         await hub.set_settings("r", {"voice_output": "glasses"})
         assert dev.sent[-1] == {"type": "settings", "settings": {"voice_output": "glasses", "mic_source": "glasses",
-                                                                 "level": "2look", "mic": "on"}}
+                                                                 "level": "full", "mic": "on", "stt": "local",
+                                                                 "tts": "local", "llm": "local"}}
         await hub.emit("r", [dict(speech)])
         assert "audio_b64" in dev.sent[-1] and "audio_b64" not in view.sent[-1]["events"][0]
         snap = view.sent[-1]["snapshot"]
@@ -650,7 +651,8 @@ def test_level_change_replans_from_current_position():
         view = FakeWS()
         hub.viewers["lv"] = {view}
         c = hub.coach("lv")
-        assert c.session.level == "2look"
+        assert c.session.level == "full"                     # the default: one step each
+        await hub.set_settings("lv", {"level": "2look"})
         await c.handle(c.session.load_state(coloured("R U R' F2 D L B U2 R2 F'")))
         for _ in range(3):
             await c.command("next")
@@ -660,7 +662,7 @@ def test_level_change_replans_from_current_position():
         assert c.session.level == "full" and c.session.solve_reason == "level"
         assert c.session.actual_state() == state and c.session.pos == 0
         types = [e["type"] for m in view.sent for e in m["events"]]
-        assert "settings" in types and types.count("solution") == 2
+        assert "settings" in types and types.count("solution") >= 2
         assert not any(s["phase"] == "oll" and s["title"].startswith("Orient") for s in c.session.steps_view())
     run(main())
 

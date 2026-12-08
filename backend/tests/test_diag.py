@@ -98,3 +98,65 @@ def test_recorder_is_off_in_tests_by_default_and_prunes(tmp_path):
     rec._open("s", {})
     rec.flush()
     assert not old.exists()
+
+
+def test_mic_audio_is_recorded_with_a_timeline_and_never_while_muted(tmp_path, monkeypatch):
+    import wave
+    from cubevision.server import Hub
+    from test_coach import FakeSTT, FakeWS
+
+    rec = ScanRecorder(root=tmp_path, mode="all")
+    monkeypatch.setattr(server, "recorder", rec)
+
+    async def main():
+        hub = Hub(stt_key="test")
+        hub.devices["mic-t"] = {FakeWS()}
+        made = []
+
+        class Stream(FakeSTT):
+            def __init__(self, key, on_partial, on_final):
+                super().__init__()
+                self.on_partial, self.on_final = on_partial, on_final
+                made.append(self)
+
+            async def close(self):
+                pass
+        monkeypatch.setattr(server, "ElevenSTT", Stream)
+        chunk = (b"\x01\x00" * 1600)                               # 100 ms
+        for _ in range(12):
+            await hub.audio("mic-t", chunk, "glasses")
+        await hub.audio("mic-t", chunk, "web")                     # not the selected mic: not recorded
+        await made[0].on_partial("why did I")
+        await made[0].on_final("Why did I turn the red side?")
+        await hub.emit("mic-t", [{"type": "speech", "id": 7, "text": "Turn the blue side clockwise.", "kind": "coach",
+                                  "interrupt": False, "audio_b64": "AAAA"}])
+        await server.handle_command("mic-t", {"type": "speech_started", "id": 7})
+        await hub.set_settings("mic-t", {"mic": "off"})            # muted: closes the run
+        for _ in range(5):
+            await hub.audio("mic-t", chunk, "glasses")             # must not be recorded
+    asyncio.run(main())
+    rec.flush()
+    (run,) = [p for p in tmp_path.iterdir() if p.name.endswith("-mic")]
+    with wave.open(str(run / "mic.wav"), "rb") as w:
+        assert (w.getnchannels(), w.getsampwidth(), w.getframerate()) == (1, 2, 16000)
+        assert w.getnframes() == 12 * 1600                          # only the selected, unmuted mic
+        assert w.readframes(2) == b"\x01\x00\x01\x00"
+    lines = [json.loads(x) for x in (run / "mic.jsonl").read_text().splitlines()]
+    kinds = [x["type"] for x in lines]
+    assert kinds[0] == "source" and lines[0]["side"] == "glasses" and lines[0]["provider"] == "cloud"
+    assert "mark" in kinds and "partial" in kinds and "final" in kinds and "coach_line" in kinds
+    final = next(x for x in lines if x["type"] == "final")
+    assert final["text"] == "Why did I turn the red side?" and final["audio_s"] == 1.2 and final["provider"] == "cloud"
+    line = next(x for x in lines if x["type"] == "coach_line")
+    assert line["text"].startswith("Turn the blue") and "audio_b64" not in line
+    summary = json.loads((run / "summary.json").read_text())
+    assert summary["kind"] == "mic" and summary["outcome"] == "muted" and summary["audio_seconds"] == 1.2
+    assert not rec.mics
+
+
+def test_mic_recording_can_be_switched_off(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUBEVISION_DIAG_AUDIO", "off")
+    rec = ScanRecorder(root=tmp_path, mode="all")
+    rec.mic("s", b"\x00\x00" * 1600, "glasses", "local")
+    rec.flush()
+    assert not list(tmp_path.iterdir()) and not rec.mics

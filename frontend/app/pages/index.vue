@@ -4,7 +4,7 @@ import type { Breakdown, VoiceState } from '~/utils/protocol'
 useHead({ title: 'CubeVision' })
 
 const session = useSession()
-const { snapshot, connected, mock, command, send, simulate, onBatch } = session
+const { snapshot, connected, mock, command, send, simulate, onBatch, auth } = session
 const voice = useVoice()
 const { unlocked, micLive } = voice
 
@@ -76,6 +76,9 @@ onBatch(({ events, snapshot: snap, fresh }) => {
         aside.value = ''
         nextTick(() => confetti.value?.fire())
         break
+      case 'warning':
+        flash(ev.message, 'warn', 5000)
+        break
       case 'reset':
         breakdown.value = null
         aside.value = ''
@@ -123,12 +126,57 @@ const statusItems = computed(() => [
 // ------------------------------------------------------------------ start gate
 const gateDone = ref(false)
 async function start() {
+  if (auth.value !== 'ok') return
   await voice.unlock()
   gateDone.value = true
-  send({ type: 'start' })      // shared: the phone starts the glasses too
+  // shared: the phone starts the glasses too (right after the token screen the socket may still be opening)
+  if (connected.value) send({ type: 'start' })
+  else {
+    const stop = watch(connected, (c) => { if (c) { stop(); send({ type: 'start' }) } })
+    setTimeout(stop, 15000)
+  }
+}
+
+// ------------------------------------------------------------------ access token
+// The server wants a token we do not have (at start, a 401, or a refused socket): the Start
+// screen asks for it instead, and nothing else talks to the server until it is accepted.
+const needToken = computed(() => auth.value === 'needed')
+const tokenDraft = ref('')
+const tokenError = ref('')
+const tokenBusy = ref(false)
+const tokenInput = ref<HTMLInputElement>()
+watch(needToken, async (on) => {
+  if (!on) return
+  gateDone.value = false
+  settingsOpen.value = false
+  showHistory.value = false
+  autoSolve.value = false
+  tokenDraft.value = ''
+  tokenError.value = ''
+  await nextTick()
+  tokenInput.value?.focus()
+}, { immediate: true })
+async function submitToken() {
+  if (tokenBusy.value || !tokenDraft.value.trim()) return
+  tokenBusy.value = true
+  tokenError.value = ''
+  const r = await session.submitToken(tokenDraft.value)
+  tokenBusy.value = false
+  if (r === 'ok') { tokenDraft.value = ''; return }
+  tokenError.value = r === 'rejected' ? 'That token was not accepted' : 'Could not reach the server. Try again.'
+  await nextTick()
+  tokenInput.value?.select()
 }
 // Start pressed on the phone (or another page): pass the gate here as well. There is no click
 // on this page, so the browser may keep sound paused until one (the page then says so).
+// "Start over" (here, on the phone or by voice), or the phone released / unlinked the glasses:
+// back to the Start screen.
+onBatch(({ events }) => {
+  if (!gateDone.value || !events.some(e => e.type === 'reset' || e.type === 'stop')) return
+  gateDone.value = false
+  settingsOpen.value = false
+  showHistory.value = false
+})
 watch(() => snapshot.value?.started, (on) => {
   if (!on || gateDone.value) return
   gateDone.value = true
@@ -152,11 +200,13 @@ function onKey(e: KeyboardEvent) {
   const t = e.target as HTMLElement | null
   if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
   if (e.metaKey || e.ctrlKey || e.altKey) return
+  if (settingsOpen.value) return // the settings dialog handles its own keys (Escape closes it)
+  if (needToken.value) return // the token form handles its own keys
   if (!gateDone.value) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); start() } return }
   if (e.key === ' ' || e.key === 'ArrowRight') { e.preventDefault(); command('next') }
   else if (e.key === 'ArrowLeft') { e.preventDefault(); command('back') }
   else if (e.key === 'r' || e.key === 'R') command('repeat')
-  else if (e.key === 'Escape') { settingsOpen.value = false; showHistory.value = false }
+  else if (e.key === 'Escape') showHistory.value = false
 }
 onMounted(() => window.addEventListener('keydown', onKey))
 onBeforeUnmount(() => {
@@ -227,18 +277,10 @@ watch(solvedShown, (on) => {
   else measure()
 })
 watch(wide, measure) // after the card has swapped in
-
-// close the settings popover on outside click
-const settingsEl = ref<HTMLElement>()
-function onDocDown(e: PointerEvent) {
-  if (settingsOpen.value && settingsEl.value && !settingsEl.value.contains(e.target as Node)) settingsOpen.value = false
-}
-onMounted(() => document.addEventListener('pointerdown', onDocDown))
-onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocDown))
 </script>
 
 <template>
-  <main class="app" :class="[phase, { gated: !gateDone }]">
+  <main class="app" :class="[phase, { gated: !gateDone || needToken }]">
     <CubeStage :frame="frame" @step-done="onStepDone" />
 
     <header ref="topEl" class="top">
@@ -247,7 +289,7 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocDown))
         <span class="word">CubeVision</span>
       </div>
       <PhaseRail class="rail" :snap="snapshot" />
-      <div class="right" ref="settingsEl">
+      <div class="right">
         <ul class="status" aria-label="Status">
           <li v-for="s in statusItems" :key="s.key" :class="{ on: s.on, alarm: s.alarm }" :title="s.label" :aria-label="s.label">
             <svg v-if="s.key === 'link'" viewBox="0 0 16 16"><circle cx="8" cy="8" r="3" /></svg>
@@ -256,12 +298,9 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocDown))
             <svg v-else viewBox="0 0 16 16"><rect x="5.5" y="1.5" width="5" height="8.5" rx="2.5" /><path d="M3 8a5 5 0 0 0 10 0M8 13v2" /></svg>
           </li>
         </ul>
-        <button type="button" class="icon" :class="{ open: settingsOpen }" aria-label="Settings" :aria-expanded="settingsOpen" @click="settingsOpen = !settingsOpen">
+        <button type="button" class="icon" :class="{ open: settingsOpen }" aria-label="Settings" aria-haspopup="dialog" :aria-expanded="settingsOpen" @click="settingsOpen = true">
           <svg viewBox="0 0 20 20"><path d="M3 6h8M15 6h2M3 14h2M9 14h8" /><circle cx="13" cy="6" r="2" /><circle cx="7" cy="14" r="2" /></svg>
         </button>
-        <Transition name="pop">
-          <SettingsPanel v-if="settingsOpen" class="settings" @close="settingsOpen = false" />
-        </Transition>
       </div>
     </header>
 
@@ -306,14 +345,32 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocDown))
       <ConversationDrawer v-if="showHistory" @close="showHistory = false" />
     </Transition>
     <ConfettiBurst ref="confetti" />
+    <SettingsModal v-model:open="settingsOpen" />
 
     <Transition name="gate">
-      <div v-if="!gateDone" class="gate">
+      <div v-if="!gateDone || needToken" class="gate">
         <div class="gate-inner">
           <span class="mark big" aria-hidden="true"><i /><i /><i /><i /></span>
           <h1>CubeVision</h1>
-          <p>Your cube coach. Sound on.</p>
-          <button type="button" class="start" @click="start">Start</button>
+          <form v-if="needToken" class="token" novalidate @submit.prevent="submitToken">
+            <label for="cv-token" class="token-label">Access token</label>
+            <p id="cv-token-help" class="token-help">This server is protected. Enter the access token you were given.</p>
+            <div class="token-row">
+              <input
+                id="cv-token" ref="tokenInput" v-model="tokenDraft" type="password" name="cv-token"
+                autocomplete="off" autocapitalize="off" spellcheck="false"
+                :aria-invalid="tokenError ? 'true' : undefined"
+                :aria-describedby="tokenError ? 'cv-token-help cv-token-error' : 'cv-token-help'"
+                @input="tokenError = ''"
+              >
+              <button type="submit" class="start" :disabled="!tokenDraft.trim() || tokenBusy">{{ tokenBusy ? 'Checking…' : 'Continue' }}</button>
+            </div>
+            <p id="cv-token-error" class="token-error" role="alert">{{ tokenError }}</p>
+          </form>
+          <template v-else>
+            <p>Your cube coach. Sound on.</p>
+            <button type="button" class="start" :class="{ waiting: auth === 'checking' }" :disabled="auth !== 'ok'" @click="start">Start</button>
+          </template>
         </div>
       </div>
     </Transition>
@@ -364,7 +421,6 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocDown))
 }
 .icon:hover, .icon.open { color: var(--text); background: rgba(255, 255, 255, 0.06); }
 .icon svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-.settings { position: absolute; top: 42px; right: 0; z-index: 20; }
 
 /* ------------------------------------------------ bottom */
 .bottom {
@@ -422,15 +478,27 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocDown))
   background: var(--text); color: var(--bg); font-weight: 600; font-size: 15px;
   transition: transform 0.15s var(--ease-out), background-color 0.2s;
 }
-.start:hover { background: #fff; }
-.start:active { transform: scale(0.97); }
+.start:hover:not(:disabled) { background: #fff; }
+.start:active:not(:disabled) { transform: scale(0.97); }
+.start:disabled { opacity: 0.45; cursor: default; }
+.start.waiting { opacity: 0; } /* asking the server whether it needs a token (a split second) */
+.token { display: flex; flex-direction: column; align-items: stretch; width: min(380px, 100%); margin-top: 22px; text-align: left; }
+.token-label { font-size: 13.5px; font-weight: 500; color: var(--text); }
+.gate .token-help { margin: 3px 0 12px; font-size: 12.5px; line-height: 1.4; color: var(--text-3); }
+.token-row { display: flex; gap: 8px; }
+.token-row input {
+  flex: 1; min-width: 0; height: 46px; padding: 0 16px; border-radius: 23px;
+  border: 1px solid var(--line-strong); background: #0e0e10; font-size: 15px;
+  transition: border-color 0.2s;
+}
+.token-row input:focus-visible { outline: none; border-color: rgba(243, 242, 238, 0.7); }
+.token-row input[aria-invalid="true"] { border-color: var(--error); }
+.token-row .start { min-width: 0; padding: 0 22px; }
+.gate .token-error { min-height: 1.4em; margin: 8px 0 0 16px; font-size: 12.5px; color: var(--error); }
 .gate-leave-active { transition: opacity 0.5s var(--ease-out); }
 .gate-leave-to { opacity: 0; }
 
 /* ------------------------------------------------ transitions */
-.pop-enter-active { transition: opacity 0.18s, transform 0.22s var(--ease-out); }
-.pop-leave-active { transition: opacity 0.12s, transform 0.12s; }
-.pop-enter-from, .pop-leave-to { opacity: 0; transform: translateY(-4px) scale(0.98); transform-origin: top right; }
 .swap-enter-active { transition: opacity 0.5s var(--ease-out), transform 0.6s var(--ease-out); transition-delay: 1.6s; }
 .swap-leave-active { transition: opacity 0.2s; }
 .swap-enter-from { opacity: 0; transform: translateY(16px); }

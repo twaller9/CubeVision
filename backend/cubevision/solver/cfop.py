@@ -127,7 +127,11 @@ def solve(state: str, cross_color: str = "W", front_color: str | None = None,
           level: str = "full") -> Solution:
     """Solve a colour facelet string (any orientation, as scanned).
 
-    level: "full" (full OLL/PLL) or "2look" (beginner 2-look OLL + 2-look PLL).
+    level: "full" = one step each: a single OLL algorithm (all 57 cases) then a single PLL
+           algorithm (all 21 cases), plus at most one final turn of the last layer.
+           "2look" = beginner 2-look OLL (edges, then corners) + 2-look PLL (corners, then edges).
+    Every last-layer case is in the tables (tests/test_one_look.py checks all of them), so
+    there is no fallback: an unmatched case raises LookupError.
     """
     v = validate(state)
     if not v.ok:
@@ -212,9 +216,10 @@ def solve(state: str, cross_color: str = "W", front_color: str | None = None,
         ]
     else:
         stages = [
-            ("oll", "OLL", ll.OLL, ll.oll_done, f"Orient the last layer so the whole top is {top}."),
+            ("oll", "OLL", ll.OLL, ll.oll_done,
+             f"One algorithm orients the whole last layer so the top is {top}."),
             ("pll", "PLL", ll.PLL, lambda x: ll.solved_up_to_auf(x) is not None,
-             "Permute the last layer — every piece into its final place."),
+             "One algorithm permutes the whole last layer — every piece into its final place."),
         ]
     for phase, title, algs, goal, why in stages:
         st = ll.find(fs, algs, goal)

@@ -1,4 +1,4 @@
-"""Model wrappers: Parakeet-RNNT (STT), Kokoro (TTS), Silero (VAD).
+"""Model wrappers: Parakeet-TDT (STT), Kokoro (TTS), Silero (VAD).
 
 All three are loaded once at startup. Inference is blocking, so the server calls
 these through `asyncio.to_thread`; a lock per model keeps GPU calls serialised.
@@ -39,14 +39,15 @@ def _device(env: str, default: str, need_gb: float = 0.0) -> str:
 
 
 class STT:
-    """nvidia/parakeet-rnnt-1.1b. fp16 on GPU (~2 GB weights + activations) when there is
-    room, otherwise fp32 on CPU (~4.5 GB RAM; ~0.25 s for a 4 s utterance on 16 cores)."""
+    """nvidia/parakeet-tdt-0.6b-v2 (English). fp16 on GPU (about 1.5 GB) when there is room,
+    otherwise fp32 on CPU."""
 
     def __init__(self, model_name: str | None = None):
         import nemo.collections.asr as nemo_asr
 
-        name = model_name or os.environ.get("CUBESPEECH_STT_MODEL", "nvidia/parakeet-rnnt-1.1b")
-        self.device = _device("CUBESPEECH_STT_DEVICE", "cpu", need_gb=3.5)
+        name = model_name or os.environ.get("CUBESPEECH_STT_MODEL", "nvidia/parakeet-tdt-0.6b-v2")
+        self.name = name
+        self.device = _device("CUBESPEECH_STT_DEVICE", "auto", need_gb=2.5)
         t = time.perf_counter()
         model = nemo_asr.models.ASRModel.from_pretrained(name, map_location="cpu")
         model.eval()
@@ -81,12 +82,16 @@ class STT:
 
 
 class TTS:
-    """hexgrad/Kokoro-82M. Small enough to run on CPU in real time."""
+    """hexgrad/Kokoro-82M. Small enough to run on CPU in real time; on the GPU a coach line
+    takes a few hundredths of a second."""
+
+    name = "hexgrad/Kokoro-82M"
+    rate = TTS_RATE
 
     def __init__(self):
         from kokoro import KPipeline
 
-        self.device = _device("CUBESPEECH_TTS_DEVICE", "cpu")
+        self.device = _device("CUBESPEECH_TTS_DEVICE", "auto", need_gb=1.0)
         self.voice = os.environ.get("CUBESPEECH_VOICE", "af_heart")
         self.speed = float(os.environ.get("CUBESPEECH_SPEED", "1.0"))
         t = time.perf_counter()
@@ -105,8 +110,15 @@ class TTS:
         return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
 
     def synthesize_wav(self, text: str, voice: str | None = None, speed: float | None = None) -> bytes:
+        return self.encode(self.synthesize(text, voice, speed), "wav")
+
+    def encode(self, audio: np.ndarray, fmt: str = "wav") -> bytes:
+        """float32 24 kHz mono -> a complete WAV or MP3 file."""
         buf = io.BytesIO()
-        sf.write(buf, self.synthesize(text, voice, speed), TTS_RATE, format="WAV", subtype="PCM_16")
+        if fmt == "mp3":
+            sf.write(buf, audio, self.rate, format="MP3")
+        else:
+            sf.write(buf, audio, self.rate, format="WAV", subtype="PCM_16")
         return buf.getvalue()
 
 
@@ -136,6 +148,10 @@ class Segmenter:
         self.voiced = 0       # consecutive voiced frames while idle
         self.silence = 0      # consecutive silent frames while speaking
         self.speech_frames = 0
+
+    def current(self) -> np.ndarray | None:
+        """The utterance so far while someone is speaking (for partial transcripts)."""
+        return np.concatenate(self.frames) if self.speaking and self.frames else None
 
     def reset(self):
         self.model.reset_states()

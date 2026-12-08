@@ -1,7 +1,8 @@
 <script setup lang="ts">
 // Camera debug feed (GET /api/vision/debug.jpg, 204 = no frame yet), polled ~2/s while shown.
+// Fetched (not an <img src>), so the access token goes in the Authorization header.
 defineEmits<{ close: [] }>()
-const { httpBase, mock, snapshot } = useSession()
+const { apiFetch, mock, snapshot } = useSession()
 // the server keeps serving the last processed frame after the glasses stop streaming (FE-B3)
 const cameraLive = computed(() => !!snapshot.value?.clients?.camera)
 const src = ref<string | null>(null)
@@ -13,7 +14,7 @@ async function poll() {
   if (!alive) return
   if (!mock.value && !document.hidden) {
     try {
-      const r = await fetch(`${httpBase()}/api/vision/debug.jpg`, { cache: 'no-store' })
+      const r = await apiFetch('/api/vision/debug.jpg', { cache: 'no-store' })
       if (r.status === 200) {
         const url = URL.createObjectURL(await r.blob())
         if (src.value) URL.revokeObjectURL(src.value)

@@ -66,7 +66,7 @@ Without keys the server still runs, as a text-only coach (`snapshot.voice.stt/tt
 | `CUBEVISION_VISION` | built-in model if `backend/models` has weights (`models/cpu` without CUDA) | `none` turns vision off |
 | `CUBEVISION_NO_DOTENV=1` | | don't read `.env` (the tests set this) |
 
-Per-session settings are changed from the web page (see PROTOCOL.md): **voice output** `web` (default) or `glasses` — which side plays the coach; **mic source** `glasses` (default) or `web` — whose mic is listened to; **level** `2look` (default, beginner last layer) or `full`.
+Per-session settings are changed from the web page (see PROTOCOL.md): **voice output** `web` (default) or `glasses` — which side plays the coach; **mic source** `glasses` (default) or `web` — whose mic is listened to; **level** `full` (default: one step for the top face, one to finish) or `2look` (two shorter steps each); **stt**, **tts**, **llm** `local` (default) or `cloud` — see "Local models" below.
 
 You can interrupt the coach at any time: it stops, listens, and answers using the live session (current step, the moves you just did, what's next). Short commands skip the LLM: "next", "repeat", "go back", "start over". The coach ignores its own voice coming back through the glasses mic.
 
@@ -226,4 +226,31 @@ cd backend
 .venv/bin/python scripts/scan_diag.py latest --replay                  # the saved frames through the current code
 ```
 
+Microphone audio that reaches speech-to-text is recorded as well (never while the mic is muted), in `*-mic` runs: `mic.wav` plus a timeline of raw and accepted transcripts and of when each coach line played. `scripts/mic_diag.py` lists them, prints the timeline, and can replay a recording through the local or cloud speech-to-text. `CUBEVISION_DIAG_AUDIO=off` turns only the audio recording off.
+
 `GET /api/diag` lists the newest runs. Frames are also recorded while solving (runs marked `solve`, each frame with the tracker's plan position, pending undo moves and best alternative cubes); `scan_diag.py <run>` prints a per-second timeline for those too. `CUBEVISION_DIAG=off` turns recording off, `scan` records only while scanning; `CUBEVISION_DIAG_DIR` and `CUBEVISION_DIAG_MAX_MB` change where and how much. The backend log is kept in `backend/data/logs/`.
+
+## Local models (speech-to-text, voice, language model)
+
+The three models the coach uses can each run in the cloud (ElevenLabs Scribe, ElevenLabs TTS, OpenAI `gpt-6-luna`) or on our own GPU machine: Parakeet-TDT 0.6B v2, Kokoro-82M and Qwen 3.5 9B (llama.cpp). The web app's settings modal switches each one (`stt`, `tts`, `llm`: `local` | `cloud`, default `local`); when the chosen side is unavailable the other is used and the modal says so.
+
+On the GPU machine (`speech/`):
+
+- `cubespeech.server` (port 8001): Parakeet + Kokoro + Silero VAD. `/tts` returns WAV or MP3, `/ws/listen` streams partial and final transcripts.
+- `llama serve -hf unsloth/Qwen3.5-9B-GGUF:Q8_0 ...` (port 8080): OpenAI-compatible, thinking switched off.
+- `cubespeech.gateway` (port 8787): the only thing exposed. Every request needs `Authorization: Bearer <key>`; `/speech/...` and `/llm/...` are proxied to the two services.
+- A tunnel publishes the gateway. Currently a quick Cloudflare tunnel, whose URL changes on every restart; the newest is in `~/cubevision-models/public_url` on that machine.
+
+All four run as systemd user services (`cubevision-llm`, `cubevision-speech`, `cubevision-gateway`, `cubevision-tunnel`, with lingering enabled so they start at boot); logs are in `~/cubevision-models/logs/`.
+
+The backend needs only the gateway key (`CUBEVISION_LOCAL_KEY` in `.env`). The gateway's address defaults to the current tunnel URL (`DEFAULT_LOCAL_URL` in `backend/cubevision/providers.py`, or `CUBEVISION_LOCAL_URL`) and can be changed while everything is running: Settings -> Models -> "Local models address" in the web app (or `POST /api/local {"url": ...}`). The choice is saved in the data directory and survives restarts. `CUBEVISION_LOCAL_URL_CMD` is optional: a shell command that prints the current URL, re-run when the gateway stops answering (useful where the backend can ssh to the GPU machine).
+
+`backend/scripts/model_bench.py` compares local and cloud latency and accuracy for all three; `backend/scripts/voice_smoke.py --models local|cloud` runs the whole voice loop against a running server.
+
+## Authentication
+
+Set `CUBEVISION_AUTH_TOKEN` (in `.env`, or the container environment) and every HTTP route and both WebSockets require it; see PROTOCOL.md. The web app asks for the token on its Start screen and remembers it in the browser; the phone app has an "Access token" field under the server address. Only `GET /health` and `GET /api/auth` answer without it. With the variable unset the server is open, which is only acceptable on a trusted network. The models gateway on the GPU machine has its own key (`CUBEVISION_LOCAL_KEY`), and the services behind it listen on localhost only.
+
+## Docker / Coolify
+
+`docker-compose.yml` builds `backend/` (API, WebSockets and vision on CPU; port 8000) and `frontend/` (the web app; port 3000). The vision weights are not in git: put `det.pt`, `pose.pt` and `colour.pt` into the `cubevision-models` volume (`/models`). Required environment: `CUBEVISION_AUTH_TOKEN`, `NUXT_PUBLIC_BACKEND_WS=wss://<backend host>`; for local models `CUBEVISION_LOCAL_KEY`; for the cloud ones `ELEVENLABS_API_KEY`, `OPENAI_API_KEY`.

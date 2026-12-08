@@ -10,6 +10,58 @@ export interface Settings {
   level: '2look' | 'full'
   /** off = muted: the coach talks one-way and nothing the user says is listened to */
   mic: 'on' | 'off'
+  /** which provider to prefer for each voice model (the server falls back to the other) */
+  stt: ModelSide
+  tts: ModelSide
+  llm: ModelSide
+}
+
+export type ModelSide = 'local' | 'cloud'
+export type ModelKind = 'stt' | 'tts' | 'llm'
+
+export interface ProviderSide {
+  /** this side works right now */
+  ok: boolean
+  /** display name, e.g. "Parakeet-TDT 0.6B v2". Empty when the side is not set up at all. */
+  model: string
+  /** short reason when ok is false, e.g. "unreachable" or "not configured" */
+  note?: string
+  /** false = not set up at all on the server (no URL / no key): the choice is disabled */
+  configured?: boolean
+}
+
+export interface ProviderStatus {
+  want: ModelSide
+  /** what is actually used now; null = nothing available */
+  using: ModelSide | null
+  local: ProviderSide
+  cloud: ProviderSide
+}
+
+export type Providers = Partial<Record<ModelKind, ProviderStatus>>
+
+/** Where the local models (our own GPU machine's gateway) are reached. Absent on older servers. */
+export interface LocalModels {
+  /** address in use */
+  url: string
+  /** the built-in default address */
+  default: string
+  /** a key for the gateway is set on the server; false = the address cannot be used at all */
+  configured: boolean
+  /** the gateway answered */
+  ok: boolean
+  /** short reason when ok is false, e.g. "unreachable" or "wrong key" */
+  note?: string
+  /** optional: the server is still checking a new address (not in the contract; honoured if sent) */
+  checking?: boolean
+}
+
+/** GET /api/auth (no token needed) */
+export interface AuthStatus {
+  /** the server has an access token configured */
+  required: boolean
+  /** the token sent with this request is valid (always true when not required) */
+  ok: boolean
 }
 
 export interface Step {
@@ -41,7 +93,7 @@ export interface Snapshot {
   stickers_known?: number
   settings?: Partial<Settings>
   clients?: { device?: boolean, camera?: boolean, device_mic?: boolean, viewers?: number }
-  voice?: { state?: VoiceState, stt?: boolean, tts?: boolean, llm?: boolean }
+  voice?: { state?: VoiceState, stt?: boolean, tts?: boolean, llm?: boolean, providers?: Providers, local?: LocalModels }
   caption?: string
   /** Start was pressed on the phone or on a web page (shared between them) */
   started?: boolean
@@ -83,6 +135,8 @@ export type ServerEvent =
   | { type: 'voice', state: VoiceState }
   | { type: 'transcript', role: 'user', text: string, final: boolean, utterance?: Utterance }
   | { type: 'conversation_cleared' }
+  /** something the client asked for was not accepted (e.g. a bad local models address) */
+  | { type: 'warning', message: string }
 
 export interface ViewerMessage {
   events?: ServerEvent[]
@@ -98,3 +152,5 @@ export type ClientMessage =
   | { type: 'say', text: string }
   | { type: 'start' | 'stop' }
   | { type: 'reset' }
+  /** change the local models address for everyone; '' = back to the default */
+  | { type: 'local', url: string }

@@ -108,14 +108,25 @@ async def main(args):
     q2 = await tts.pcm16k("Wait, which one is the front face?")
     http_base = args.url.replace("ws", "http", 1)
     sid = args.session
-    async with httpx.AsyncClient(base_url=http_base, timeout=60) as http:
+    token = args.token if args.token is not None else env("CUBEVISION_AUTH_TOKEN")
+    tok = f"&token={token}" if token else ""
+    hdr = {"Authorization": f"Bearer {token}"} if token else {}
+    async with httpx.AsyncClient(base_url=http_base, timeout=60, headers=hdr) as http:
         viewer, device = Client("viewer"), Client("device")
-        viewer.ws = await websockets.connect(f"{args.url}/ws/viewer?session={sid}", max_size=None)
-        device.ws = await websockets.connect(f"{args.url}/ws/device?session={sid}", max_size=None)
+        viewer.ws = await websockets.connect(f"{args.url}/ws/viewer?session={sid}{tok}", max_size=None)
+        device.ws = await websockets.connect(f"{args.url}/ws/device?session={sid}{tok}", max_size=None)
         tasks = [asyncio.create_task(viewer_loop(viewer)), asyncio.create_task(device_loop(device))]
         await device.ws.send(json.dumps({"type": "hello", "device": "smoke", "app_version": "0",
                                          "caps": ["speech", "stop_audio", "settings"]}))
-        await viewer.ws.send(json.dumps({"type": "settings", "voice_output": "web", "mic_source": "glasses"}))
+        st = {"type": "settings", "voice_output": "web", "mic_source": "glasses", "mic": "on"}
+        if args.models:                       # which models answer: local (our GPU machine) or cloud
+            st.update(stt=args.models, tts=args.models, llm=args.models)
+        await viewer.ws.send(json.dumps(st))
+        if args.models:
+            await asyncio.sleep(0.5)
+            pv = (httpx.get(f"{http_base}/api/{sid}", headers=hdr).json().get("voice") or {}).get("providers") or {}
+            print("models in use:", {k: f"{v.get('using')} ({(v.get(v.get('using') or 'cloud') or {}).get('model')})"
+                                     for k, v in pv.items()})
         await device.ws.send(json.dumps({"type": "mic", "on": True}))
         await http.post(f"/api/{sid}/simulate", json={"action": "scramble", "moves": "R U R' F2 D L B2"})
         await wait_quiet(viewer)
@@ -180,4 +191,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="ws://127.0.0.1:8010")
     ap.add_argument("--session", default="smoke")
+    ap.add_argument("--token", default=None, help="the server's access token (default: CUBEVISION_AUTH_TOKEN from .env)")
+    ap.add_argument("--models", choices=["local", "cloud"], default=None,
+                    help="set the session's stt / tts / llm to this before the test")
     sys.exit(asyncio.run(main(ap.parse_args())))

@@ -103,3 +103,20 @@ def test_coach_keeps_talking_while_muted():
         if r["snapshot"]["phase"] == "solved":
             break
     assert r["snapshot"]["phase"] == "solved"
+
+
+def test_start_over_ends_the_started_state_so_the_web_app_returns_to_start():
+    c = TestClient(app)
+    with c.websocket_connect("/ws/viewer?session=so1") as view:
+        view.receive_json()
+        view.send_json({"type": "start"})
+        while not view.receive_json()["snapshot"]["started"]:
+            pass
+        view.send_json({"type": "reset"})                 # "Start over" (web or phone)
+        seen = []
+        for _ in range(12):
+            m = view.receive_json()
+            seen += [e["type"] for e in m["events"]]
+            if "stop" in seen and "reset" in seen and m["snapshot"]["started"] is False:
+                break
+        assert "reset" in seen and "stop" in seen and m["snapshot"]["started"] is False

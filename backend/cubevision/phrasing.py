@@ -173,8 +173,10 @@ def step_intro(step, colours: dict[str, str], pair_no: int = 0, first_pair: bool
         "co": f"Next, let's make the whole {top} side {top}.",
         "cp": f"Now let's put the corners of the {top} side in their correct spots.",
         "ep": f"Last step: let's move the edges of the {top} side into place.",
-        "oll": f"Now the last layer, the {top} side! Let's make all of it {top}.",
-        "pll": f"Almost there. Now we move the pieces around the {top} side into their final places.",
+        "oll": f"Now the last layer, the {top} side! One sequence makes all of it {top}. The rest of the "
+               f"cube will look scrambled partway through, that's normal, it all falls into place by the end.",
+        "pll": f"Last big step: one sequence that moves the pieces around the {top} side into their final "
+               f"places. Again, it looks messy in the middle and is whole again at the end.",
         "auf": f"Just one last turn of the {top} side.",
     }.get(st, "Next step.")
 
@@ -219,10 +221,12 @@ def step_why(step, colours: dict[str, str]) -> str:
         "cp": f"The corners of the {top} side get swapped around so each one sits between its matching "
               f"side colours.",
         "ep": f"The edges of the {top} side get cycled so every side colour matches. Then the cube is solved.",
-        "oll": f"One sequence that twists and flips the pieces of the {top} side so the whole {top} side "
-               f"is {top}.",
-        "pll": f"One sequence that moves the pieces around the {top} side to their final spots without "
-               f"changing the {top} side.",
+        "oll": f"A single sequence, picked for exactly this pattern of the {top} side, that twists and flips "
+               f"its pieces so the whole {top} side is {top} in one go. The first two layers get scrambled "
+               f"along the way and are restored by the end of the sequence.",
+        "pll": f"A single sequence, picked for exactly this arrangement, that moves the pieces around the "
+               f"{top} side to their final spots in one go, keeping the {top} side {top}. Then at most "
+               f"one last turn of the {top} side and the cube is solved.",
         "auf": f"The {top} side just needs one last turn so it matches the sides around it.",
     }.get(st, "")
 
@@ -239,8 +243,10 @@ _DONE = {
     "cp": ("Corners are in place.", "The corners are done.", "Nice, the corners are where they belong.",
            "That's the corners sorted."),
     "ep": ("Looking good!", "Nice!", "Great, nearly there!", "That part's done!"),
+    "pll": ("That's the last sequence done!", "Great, that was the long one!", "Nice, every piece is sorted.",
+            "Done, the hard part's over!"),
 }
-_DONE["oll"], _DONE["pll"] = _DONE["co"], _DONE["ep"]
+_DONE["oll"] = _DONE["co"]
 
 
 def step_done_line(step, colours: dict[str, str], pair_no: int = 0, last_pair: bool = False,
