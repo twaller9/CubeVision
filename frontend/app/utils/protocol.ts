@@ -97,6 +97,8 @@ export interface Snapshot {
   caption?: string
   /** Start was pressed on the phone or on a web page (shared between them) */
   started?: boolean
+  /** the full demo is running (or has finished) on a virtual cube; the camera is ignored */
+  demo?: boolean
   orientation?: { top: string, front: string, bottom: string, right: string, rotation_from_scan: string } | null
   steps?: Step[]
   step_index?: number
@@ -133,7 +135,8 @@ export interface Utterance {
 export type ServerEvent =
   | { type: 'welcome' }
   | { type: 'settings', settings: Partial<Settings> }
-  | { type: 'reset' }
+  /** demo = the full demo starts over on a fresh virtual cube: stay on the solving screen */
+  | { type: 'reset', demo?: boolean }
   | { type: 'start' }
   | { type: 'stop' }
   | { type: 'scan_progress', faces_seen: string[], missing: string[], stickers_known: number }
@@ -160,7 +163,7 @@ export interface ViewerMessage {
   conversation?: Utterance[]
 }
 
-export type SimAction = 'live_scan' | 'next_move' | 'wrong_move' | 'drop' | 'rescan'
+export type SimAction = 'demo' | 'live_scan' | 'next_move' | 'wrong_move' | 'drop' | 'rescan'
 export type ClientMessage =
   | { type: 'settings' } & Partial<Settings>
   | { type: 'speech_started' | 'speech_ended', id: string | number }

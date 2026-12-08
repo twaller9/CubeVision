@@ -43,7 +43,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 cd ../frontend && npm install && npm run dev       # the web app, http://localhost:3000
 ```
 
-The web app and the phone relay talk to the backend with the v2 wire protocol in [PROTOCOL.md](PROTOCOL.md). The simulator (`POST /api/<session>/simulate` with `live_scan`, `scramble`, `next_move`, `wrong_move`, `drop`, `rescan`, `show_all`) runs the whole loop with a virtual cube, so you don't need glasses or a vision model. The old dashboard at http://localhost:8000 still works for a quick look.
+The web app and the phone relay talk to the backend with the v2 wire protocol in [PROTOCOL.md](PROTOCOL.md). The simulator (`POST /api/<session>/simulate` with `live_scan`, `scramble`, `next_move`, `wrong_move`, `drop`, `rescan`, `show_all`) runs the whole loop with a virtual cube, so you don't need glasses or a vision model. `demo` (the **Run demo** button in the web app's Settings) does all of it in one go: a fixed virtual cube is scanned and solved from start to finish with the real coach, as a fallback when the glasses or the camera misbehave during a demonstration. The old dashboard at http://localhost:8000 still works for a quick look.
 
 ## Voice coach (v2)
 

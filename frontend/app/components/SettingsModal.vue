@@ -186,6 +186,22 @@ function onForgetToken() {
 const DEMO: [SimAction, string][] = [
   ['live_scan', 'Scramble & scan'], ['next_move', 'Right move'], ['wrong_move', 'Wrong move'], ['drop', 'Drop'], ['rescan', 'Rescan'],
 ]
+// Full demo: the server scans and solves a virtual cube from start to finish with the real coach
+// (POST simulate {"action":"demo"}). The fallback for a demonstration where the glasses or the
+// camera misbehave: nothing but this page and the server is needed.
+const demoOn = computed(() => !!snapshot.value?.demo)
+const demoBusy = ref(false)
+const demoError = ref('')
+async function runDemo() {
+  if (demoBusy.value) return
+  demoBusy.value = true
+  demoError.value = ''
+  autoSolve.value = false
+  const ok = await simulate('demo')
+  demoBusy.value = false
+  if (ok) open.value = false
+  else demoError.value = 'Could not start the demo: the server did not answer'
+}
 const question = ref('')
 function ask() {
   const text = question.value.trim()
@@ -247,6 +263,7 @@ watch(open, async (on) => {
     clearTimeout(confirmTimer)
     confirmReset.value = false
     if (!addrPending.value && local.value) { addrDraft.value = local.value.url; addrError.value = '' }
+    demoError.value = ''
     if (returnTo?.isConnected) returnTo.focus({ preventScroll: true })
     returnTo = null
   }
@@ -340,6 +357,20 @@ function onBackdropClick(e: MouseEvent) {
             <div class="actions">
               <button type="button" class="ghost" @click="openConversation">Conversation</button>
               <button type="button" class="ghost" :class="{ danger: confirmReset }" @click="startOver">{{ confirmReset ? 'Click again to start over' : 'Start over' }}</button>
+            </div>
+          </section>
+
+          <section class="group" aria-labelledby="g-demo">
+            <h3 id="g-demo">Demo</h3>
+            <div class="row">
+              <div class="what">
+                <span class="name">Full demo</span>
+                <span v-if="demoError" id="d-demo" class="status error" role="alert">{{ demoError }}</span>
+                <span v-else id="d-demo" class="desc">{{ demoOn ? 'Running on a virtual cube. Start over ends it.' : 'Scans and solves a virtual cube from start to finish. No glasses needed.' }}</span>
+              </div>
+              <div class="end">
+                <button type="button" class="ghost" :disabled="demoBusy" aria-describedby="d-demo" @click="runDemo">{{ demoBusy ? 'Starting…' : demoOn ? 'Restart demo' : 'Run demo' }}</button>
+              </div>
             </div>
           </section>
 

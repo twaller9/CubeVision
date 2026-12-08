@@ -86,7 +86,7 @@ Every event has `type`. Events never carry `say` any more; anything spoken arriv
 |---|---|---|
 | `welcome` | | reply to `hello` |
 | `settings` | `settings` | settings changed (also sent to a device right after `welcome`) |
-| `reset` | | session started over |
+| `reset` | `demo`? | session started over. With `demo: true` the full demo (below) starts on a fresh virtual cube: viewers clear the old solve but stay where they are instead of returning to the Start screen. |
 | `start` / `stop` | | The session was started / stopped (see `start` / `stop` under client messages). A device that gets `start` begins streaming, one that gets `stop` releases the glasses; a viewer leaves / returns to its Start screen. `start` is also sent to a device right after `welcome` + `settings` when the session is already running. |
 | `scan_progress` | `faces_seen`, `missing`, `stickers_known` | scan advanced |
 | `scan_error` | `errors`, `ambiguous` | scan inconsistent |
@@ -175,4 +175,7 @@ JSON:
   `POST /api/{session}/simulate {"action"}` with `live_scan` | `scramble` | `next_move` (does the
   shown move, undo moves included) | `wrong_move` | `show_all` | `drop` (3 random turns → the
   tracker goes `lost`, or `off_track` if it can still explain them) | `rescan` (re-reads the
-  current simulated cube live, without a new scramble).
+  current simulated cube live, without a new scramble) | `demo` (the full demo: starts the
+  session, then scans and solves a fixed virtual cube from start to finish on its own, each move
+  once the coach has stopped talking; camera frames are ignored and `snapshot.demo` is true until
+  "Start over" / `stop` / another simulator scan. `moves` = another scramble).

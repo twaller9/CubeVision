@@ -159,6 +159,7 @@ class Hub:
         """"Start over" (from the web app, the phone or by voice): fresh vision state, and the
         session is not started any more, so the web app goes back to its Start screen."""
         _reset_vision()
+        _stop_demo(sid)
         try:
             asyncio.get_running_loop().create_task(self.set_started(sid, False))
         except RuntimeError:
@@ -238,6 +239,7 @@ class Hub:
                              "configured": False, "ok": False, "note": "no key configured on the server"}}
         snap["caption"] = c.caption
         snap["started"] = bool(self.started.get(sid))
+        snap["demo"] = sid in DEMOS          # the full demo runs (or ran) on a virtual cube
         link = self.link_view(sid)
         if link is not None:
             snap["clients"]["link"] = link
@@ -432,6 +434,7 @@ class Hub:
         if self.require_start:
             c.active = on
         if not on:
+            _stop_demo(sid)
             if self.require_start:
                 await c.stop("reset")            # stop talking, forget what was queued
                 recorder.mic_close(sid, "stopped")
@@ -888,7 +891,7 @@ async def _frame_worker(sid: str, pipe: FramePipe):
 def submit_frame(sid: str, data: bytes):
     """A camera frame from the device socket. Never blocks the receive loop."""
     t_wall, t_mono = time.time(), time.monotonic()
-    if hub.idle(sid):               # not started: the cube is not being watched
+    if hub.idle(sid) or sid in DEMOS:   # not started, or the full demo's virtual cube is in charge
         return
     hub.last_frame[sid] = t_mono
     st = hub.frame_stats(sid)
@@ -923,7 +926,7 @@ async def _legacy_frame(sid: str, jpeg: bytes, meta: dict, t_wall: float, t_mono
 
 async def handle_frame(sid: str, jpeg: bytes) -> list[dict]:
     """Process one frame now and return its events (REST /frame and tests)."""
-    if hub.idle(sid):
+    if hub.idle(sid) or sid in DEMOS:
         return []
     t_wall, t_mono = time.time(), time.monotonic()
     hub.last_frame[sid] = t_mono
@@ -1245,7 +1248,7 @@ SIM: dict[str, str] = {}
 
 
 class SimIn(BaseModel):
-    action: str     # live_scan | scramble | next_move | wrong_move | show_all | drop | rescan
+    action: str     # demo | live_scan | scramble | next_move | wrong_move | show_all | drop | rescan
     moves: str | None = None
 
 
@@ -1266,16 +1269,17 @@ def _sim_views(sid: str, faces=None) -> list[dict]:
 LIVE_SCANS: dict[str, asyncio.Task] = {}
 
 
-async def _live_scan(session: str, delay: float, scramble: str | None = None):
+async def _live_scan(session: str, delay: float, scramble: str | None = None, demo: bool = False):
     """Feed the scan the way a vision model would: a few stickers per frame, face by face,
     with a short pause between frames. With a scramble: new cube and reset first; without:
-    re-read the current simulated cube (recovery after a drop)."""
+    re-read the current simulated cube (recovery after a drop). demo: the reset is marked
+    `demo` (viewers stay on the solving screen instead of going back to Start)."""
     c = hub.coach(session)
     sess = c.session
     if scramble is not None:
         SIM[session] = "".join(DEFAULT_SCHEME[ch] for ch in apply(SOLVED, scramble))
         await hub.emit(session, [{"type": "sim", "scramble": scramble}])
-        await c.handle(sess.reset())
+        await c.handle([{**e, "demo": True} for e in sess.reset()] if demo else sess.reset())
     elif sess.phase != "scanning":
         await c.command("rescan")
     rng = random.Random()
@@ -1317,11 +1321,86 @@ async def _feed_until_event(session: str, frames: int, nfaces: int = 2) -> list[
     return events
 
 
+# ------------------------------------------------------------------ full demo
+# One click (Settings -> "Run demo"): a virtual cube is scrambled, scanned and solved move by
+# move with the real solver and the real coach voice, each move done once the coach has finished
+# talking. No glasses needed; camera frames are ignored while it is in charge (submit_frame), so
+# a connected pair cannot disturb it. It ends with "Start over" / Stop, or another simulator scan.
+# The scramble is fixed so the demo is the same every time: a short solve (42 moves) with every
+# stage in it (cross, four pairs, a one-step top face, a last-layer swap).
+DEMO_SCRAMBLE = "L2 F' U2 R2 L' U B R B2 R' B2 D2 R B2 L U B' U' B2 U'"
+DEMO_SCAN_DELAY_S = 0.3     # between simulated scan frames
+DEMO_PAUSE_S = 0.9          # after the coach stops talking, before "the user" does the move
+DEMO_WAIT_S = 25.0          # longest wait for the coach to finish a line
+DEMOS: dict[str, asyncio.Task] = {}     # stays (finished) until the demo is left, see _stop_demo
+
+
+def _stop_demo(sid: str) -> None:
+    """Leave the demo: the real camera is listened to again."""
+    t = DEMOS.pop(sid, None)
+    try:
+        me = asyncio.current_task()
+    except RuntimeError:
+        me = None
+    if t is not None and t is not me and not t.done():
+        t.cancel()
+
+
+async def _demo_quiet(c: Coach) -> None:
+    end = time.monotonic() + DEMO_WAIT_S
+    while (c.busy or c.voice_state != "idle") and time.monotonic() < end:
+        await asyncio.sleep(0.1)
+
+
+async def _demo(session: str, scramble: str):
+    c = hub.coach(session)
+    sess = c.session
+    await hub.set_started(session, True)        # every page leaves its Start screen; the coach talks
+    c._cancel_answer()                          # as "Start over" does: nothing left from a solve before
+    c._cancel_task("summary_task")
+    await c.stop("reset")
+    await _live_scan(session, DEMO_SCAN_DELAY_S, scramble, demo=True)
+    stuck = 0
+    for _ in range(400):
+        if sess.phase == "solved" or stuck >= 5:
+            break
+        if sess.phase == "scanning":            # e.g. "scan again" by voice: show it the cube again
+            await _live_scan(session, DEMO_SCAN_DELAY_S)
+            stuck += 1
+            continue
+        await _demo_quiet(c)
+        await asyncio.sleep(DEMO_PAUSE_S)
+        nm = sess.next_move()
+        if sess.phase != "solving" or not nm:
+            stuck += 1
+            continue
+        _sim_turn(session, nm[0])
+        await hub.emit(session, [{"type": "sim", "did": nm[0]}])
+        stuck = 0 if await _feed_until_event(session, 8) else stuck + 1
+    if sess.phase != "solved":
+        log.warning("demo %s stopped before the end (phase %s)", session, sess.phase)
+
+
+def _start_demo(session: str, scramble: str | None = None) -> str:
+    scr = scramble or DEMO_SCRAMBLE
+    _stop_demo(session)
+    old = LIVE_SCANS.pop(session, None)
+    if old and not old.done():
+        old.cancel()
+    DEMOS[session] = asyncio.create_task(_demo(session, scr))
+    return scr
+
+
 @app.post("/api/{session}/simulate")
 async def simulate(session: str, body: SimIn):
     c = hub.coach(session)
     sess = c.session
     events: list[dict] = []
+    if body.action == "demo":
+        scr = _start_demo(session, body.moves)
+        return {"events": [{"type": "sim", "scramble": scr, "demo": True}], "snapshot": hub.snapshot(session)}
+    if body.action in ("live_scan", "scramble"):
+        _stop_demo(session)         # a manual simulator run takes over from the demo
     if body.action == "live_scan":
         scr = body.moves or " ".join(random.choice(FACE_TURNS) for _ in range(20))
         _start_live(session, scr)

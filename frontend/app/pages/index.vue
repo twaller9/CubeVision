@@ -152,7 +152,8 @@ const pausedHint = computed(() => {
 })
 const micProblem = computed(() => gateDone.value && voice.webMicWanted.value && voice.micError.value
   ? `Mic unavailable: ${voice.micError.value}` : '')
-const glassesHint = computed(() => connected.value && !mock.value && snapshot.value && !clients.value.device)
+const demoRun = computed(() => gateDone.value && !!snapshot.value?.demo)
+const glassesHint = computed(() => connected.value && !mock.value && snapshot.value && !clients.value.device && !demoRun.value)
 const statusItems = computed(() => [
   { key: 'link', on: connected.value, label: connected.value ? 'Connected' : 'Reconnecting…', alarm: !connected.value },
   { key: 'glasses', on: !!clients.value.device, label: clients.value.device ? 'Glasses connected' : 'Glasses not connected' },
@@ -217,7 +218,8 @@ function backToStart() {
   autoSolve.value = false
 }
 onBatch(({ events }) => {
-  if (events.some(e => e.type === 'reset' || e.type === 'stop')) backToStart()
+  // (a reset marked `demo` is the full demo starting on a fresh cube: stay here and watch it)
+  if (events.some(e => (e.type === 'reset' && !e.demo) || e.type === 'stop')) backToStart()
 })
 // The page mirrors the session: started = running (no gate), not started = the Start screen.
 watch(() => snapshot.value?.started, (on) => {
@@ -430,6 +432,7 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocDown))
     <Transition name="fade">
       <p v-if="soundPaused && !stepToast" key="sound" class="hint">{{ pausedHint }}</p>
       <p v-else-if="micProblem && !stepToast" key="mic" class="hint">{{ micProblem }}</p>
+      <p v-else-if="demoRun && !stepToast" key="demo" class="hint">Demo run on a virtual cube</p>
       <p v-else-if="glassesHint && !stepToast" key="glasses" class="hint">Glasses not connected</p>
     </Transition>
     <MoveContext v-if="phase === 'solving'" ref="whyEl" v-model:open="whyOpen" class="why-pos" :ctx="moveCtx" />

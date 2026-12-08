@@ -158,3 +158,32 @@ def test_live_scan_endpoint():
     c = TestClient(app)
     r = c.post("/api/live1/simulate", json={"action": "live_scan"}).json()
     assert r["events"][0]["live"]
+
+
+def test_full_demo_runs_to_solved(monkeypatch):
+    """Settings -> "Run demo": a virtual cube is scanned and solved start to finish, camera
+    frames are ignored meanwhile, and "Start over" leaves the demo."""
+    import time
+    from cubevision import server
+    monkeypatch.setattr(server, "DEMO_SCAN_DELAY_S", 0.0)
+    monkeypatch.setattr(server, "DEMO_PAUSE_S", 0.0)
+    monkeypatch.setattr(server, "DEMO_WAIT_S", 0.0)
+    with TestClient(app) as c:
+        with c.websocket_connect("/ws/viewer?session=demo1") as ws:
+            r = c.post("/api/demo1/simulate", json={"action": "demo"}).json()
+            assert r["events"][0]["demo"] and r["snapshot"]["demo"]
+            seen, snap = [], r["snapshot"]
+            end = time.time() + 60
+            while snap["phase"] != "solved" and time.time() < end:
+                msg = ws.receive_json()
+                seen += msg.get("events", [])
+                snap = msg.get("snapshot") or snap
+            assert snap["phase"] == "solved" and snap["demo"] and snap["started"]
+            resets = [e for e in seen if e["type"] == "reset"]
+            assert resets and all(e.get("demo") for e in resets)      # viewers stay off the Start screen
+            assert not any(e["type"] in ("off_track", "lost") for e in seen)
+            assert sum(len(e["moves_done"]) for e in seen if e["type"] == "progress") == snap["total_moves"]
+            assert "demo1" in server.DEMOS       # camera frames are ignored while this holds
+            c.post("/api/demo1/command", json={"action": "reset"})
+            assert "demo1" not in server.DEMOS
+            assert not c.get("/api/demo1").json()["demo"]

@@ -108,6 +108,7 @@ export function createMockDriver(emit: Emit) {
     }, 1400)
   }
   let started = false
+  let demo = false // the full demo ("Run demo" in Settings): a clean run, no slip, no drop
   let phase: Snapshot['phase'] = 'scanning'
   let solving = SOLVED // solving frame
   let scanRotation = 'x2' // scan frame -> solving frame
@@ -155,6 +156,7 @@ export function createMockDriver(emit: Emit) {
       settings: { ...settings },
       clients: { device: true, camera: true, device_mic: settings.mic === 'on', viewers: 1 },
       started,
+      demo,
       voice: { state: voice, ...Object.fromEntries((['stt', 'tts', 'llm'] as const).map(k => [k, sides(k).local.ok || sides(k).cloud.ok])), providers: providers(), local: { ...local } },
       caption,
       orientation: scanning ? null : { top: 'Y', front: 'G', bottom: 'W', right: 'O', rotation_from_scan: scanRotation },
@@ -322,6 +324,7 @@ export function createMockDriver(emit: Emit) {
   }
 
   function reset() {
+    demo = false
     startedAt = 0
     caption = ''
     send([{ type: 'stop_audio', reason: 'reset' }, { type: 'reset' }])
@@ -401,6 +404,15 @@ export function createMockDriver(emit: Emit) {
       }
     },
     simulate(action: SimAction) {
+      if (action === 'demo') {
+        startedAt = 0; caption = ''
+        send([{ type: 'stop_audio', reason: 'reset' }, { type: 'reset', demo: true }])
+        startScan(true)
+        demo = started = auto = true
+        didWrong = didDrop = true // nothing goes wrong in the demo
+        send([{ type: 'start' }])
+        return schedule(600)
+      }
       if (action === 'live_scan') { reset(); schedule(600) }
       else if (action === 'next_move') userMove(true)
       else if (action === 'wrong_move') userMove(false)

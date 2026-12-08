@@ -212,13 +212,15 @@ export function useSession() {
   function sendBinary(buf: ArrayBuffer) { transport?.send(buf) }
   const command = (action: 'next' | 'back' | 'repeat' | 'rescan' | 'reset') => send({ type: 'command', action })
 
-  async function simulate(action: SimAction) {
-    if (transport?.simulate) return transport.simulate(action)
+  /** false = the server did not take it (unreachable, refused) */
+  async function simulate(action: SimAction): Promise<boolean> {
+    if (transport?.simulate) { transport.simulate(action); return true }
     try {
-      await apiFetch(`/api/${encodeURIComponent(session())}/simulate`, {
+      const r = await apiFetch(`/api/${encodeURIComponent(session())}/simulate`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }),
       })
-    } catch (e) { console.warn('[cubevision] simulate failed', e) }
+      return r.ok
+    } catch (e) { console.warn('[cubevision] simulate failed', e); return false }
   }
 
   function onBatch(fn: Listener) {
