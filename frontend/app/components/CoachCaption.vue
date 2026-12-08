@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import type { NextMove, VoiceState } from '~/utils/protocol'
 
+/** Scan checklist: one entry per side (by centre colour) with how many of its 9 stickers are read. */
+export interface ScanGuide { faces: { c: string, n: number }[], next: string }
+
 defineProps<{
   main: string
   move: NextMove | null
@@ -8,7 +11,14 @@ defineProps<{
   user: string
   voice: VoiceState
   alert: { text: string, tone: 'error' | 'warn', key: number } | null
+  scan?: ScanGuide | null
 }>()
+
+// sticker colours, matching the 3D cube
+const SWATCH: Record<string, string> = {
+  W: '#f2f1ea', Y: '#ffd21f', R: '#d8232a', O: '#ff7417', G: '#14b350', B: '#1565d8',
+}
+const NAMES: Record<string, string> = { W: 'white', Y: 'yellow', R: 'red', O: 'orange', G: 'green', B: 'blue' }
 </script>
 
 <template>
@@ -16,14 +26,26 @@ defineProps<{
     <div class="meta">
       <VoiceGlyph :state="voice" />
       <Transition name="chip" mode="out-in">
-        <span v-if="move?.kind === 'undo'" key="undo" class="chip undo">Undo</span>
+        <span v-if="move?.kind === 'undo'" :key="`undo${move.move}`" class="chip undo" :title="`Undo: ${move.move}`">
+          Undo<span class="nota">{{ move.move }}</span>
+        </span>
+        <span v-else-if="move" :key="move.move" class="chip plan" :title="`Move in cube notation: ${move.move}`">{{ move.move }}</span>
       </Transition>
+      <ul v-if="scan" class="sides" aria-label="Sides read">
+        <li
+          v-for="f in scan.faces" :key="f.c" :class="{ done: f.n >= 9, seen: f.n > 0 }"
+          :style="{ '--sw': SWATCH[f.c], '--fill': `${Math.round(f.n / 9 * 100)}%` }"
+          :title="`${NAMES[f.c]} side: ${f.n >= 9 ? 'read' : f.n ? `${f.n} of 9 stickers` : 'not seen yet'}`"
+          :aria-label="`${NAMES[f.c]} side ${f.n >= 9 ? 'read' : f.n ? `${f.n} of 9` : 'not seen'}`"
+        />
+      </ul>
       <Transition name="fade">
         <span v-if="alert" :key="alert.key" class="alert" :class="alert.tone">{{ alert.text }}</span>
       </Transition>
     </div>
     <Transition name="aside" mode="out-in">
       <p v-if="aside" :key="aside" class="aside">{{ aside }}</p>
+      <p v-else-if="scan?.next" :key="scan.next" class="aside next">{{ scan.next }}</p>
     </Transition>
     <Transition name="line" mode="out-in">
       <h1 :key="main" class="main" :class="{ undo: move?.kind === 'undo' }">{{ main }}</h1>
@@ -47,6 +69,22 @@ defineProps<{
   color: var(--bg); background: var(--plan);
 }
 .chip.undo { background: var(--undo); }
+.chip.plan {
+  font-family: var(--font-display); font-size: 14px; min-width: 24px;
+  background: rgba(255, 255, 255, 0.1); color: var(--text);
+}
+.nota { font-family: var(--font-display); font-size: 13px; padding-left: 7px; border-left: 1px solid rgba(0, 0, 0, 0.25); }
+.sides { list-style: none; margin: 0; padding: 0; display: flex; gap: 7px; }
+.sides li {
+  width: 14px; height: 14px; border-radius: 4px; box-sizing: border-box;
+  border: 1.5px solid color-mix(in srgb, var(--sw) 45%, transparent);
+  /* fills bottom-up as the side's stickers are read */
+  background: linear-gradient(to top, var(--sw) var(--fill), transparent var(--fill));
+  opacity: 0.5; transition: opacity 0.3s, transform 0.3s var(--ease-out);
+}
+.sides li.seen { opacity: 0.85; }
+.sides li.done { opacity: 1; border-color: var(--sw); transform: scale(1.08); }
+.aside.next { color: var(--text); font-weight: 500; }
 .alert { font-size: 12.5px; font-weight: 500; }
 .alert.error { color: var(--error); }
 .alert.warn { color: var(--undo); }

@@ -18,6 +18,9 @@ export const STICKER_HEX: Record<string, number> = {
   W: 0xf2f1ea, Y: 0xffd21f, R: 0xd8232a, O: 0xff7417, G: 0x14b350, B: 0x1565d8,
 }
 const UNKNOWN_HEX = 0x24262b
+// how much the stickers outside the turning layer / highlighted step are darkened (1 = not at all)
+const PREVIEW_DIM = 0.72
+const HIGHLIGHT_DIM = 0.55
 const PLAN_HEX = 0xf4f3ee
 const UNDO_HEX = 0xffad1f
 const ERROR_HEX = 0xff3b30
@@ -423,7 +426,8 @@ export function createLiveCube(container: HTMLElement): LiveCube {
     if (now < holdUntil) { arrowOpacity = 0; p.t0 = Math.max(p.t0, holdUntil + 150); if (attachedFace) setPivot(attachedFace, 0); previewAngle = 0; return }
     attachLayer(p.face)
     const layer = new Set(layerStickers(p.face))
-    stickers.forEach((s, i) => { if (!highlightUntil) s.dimTarget = layer.has(i) ? 1 : 0.42 })
+    // light dim only: a heavy one turns yellow olive and white grey, and colour is the whole point
+    stickers.forEach((s, i) => { if (!highlightUntil) s.dimTarget = layer.has(i) ? 1 : PREVIEW_DIM })
     arrowOpacity = 1
     if (reduceMotion) { previewAngle = 0; setPivot(p.face, 0); return }
     const t = Math.max(0, now - p.t0) % CYCLE_LEN
@@ -446,7 +450,7 @@ export function createLiveCube(container: HTMLElement): LiveCube {
     highlightUntil = now + 1900
     holdUntil = now + 1300
     stickers.forEach((s, i) => {
-      s.dimTarget = set.has(i) ? 1 : 0.3
+      s.dimTarget = set.has(i) ? 1 : HIGHLIGHT_DIM
       if (!set.has(i)) return
       tween(1700, (t) => { s.glow = 0.55 * Math.sin(Math.PI * Math.min(1, t * 2)) ** 2 + 0.2 * Math.sin(Math.PI * t) }, (i % 9) * 18)
     })

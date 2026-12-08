@@ -104,6 +104,22 @@ export interface Snapshot {
   total_moves?: number
   next?: NextMove | null
   breakdown?: Breakdown | null
+  /** camera frame pipeline rates (GET /api/<session>/stats has the same) */
+  frames?: { processed_fps?: number, received_fps?: number, processed_total?: number }
+  /** the "Live vision" panel (backend/cubevision/vision_view.py) */
+  vision?: {
+    last?: VisionFrame | null
+    /** while scanning: per side (centre colour), how sure each sticker's reading is */
+    certainty?: Record<string, { views: number, cells: [string, number][] }> | null
+  }
+}
+
+export interface VisionFrame {
+  t: number
+  sides: string[]
+  stickers: number
+  least_sure: { side: string | null, row: number, col: number, colour: string, p: number, alt: string | null, alt_p: number | null } | null
+  screen_rejected: boolean
 }
 
 export interface Utterance {

@@ -12,9 +12,15 @@ const autoSolve = useState('auto-solve', () => false)
 const showCamera = useState('show-camera', () => false)
 const showHistory = useState('show-history', () => false)
 const settingsOpen = ref(false)
+const statusOpen = ref(false)
 
 const phase = computed(() => snapshot.value?.phase ?? 'scanning')
 const next = computed(() => (phase.value === 'solving' ? snapshot.value?.next ?? null : null))
+// "Why this move?" panel (left side while solving)
+const moveCtx = computed(() => (gateDone.value ? explainMove(snapshot.value as Parameters<typeof explainMove>[0]) : null))
+const whyOpen = ref(false)
+const whyEl = ref<{ $el?: HTMLElement }>()
+const feedEl = ref<{ $el?: HTMLElement }>()
 const voiceState = computed<VoiceState>(() => liveVoice.value ?? snapshot.value?.voice?.state ?? 'idle')
 
 // ------------------------------------------------------------------ transient UI from events
@@ -104,15 +110,46 @@ const mainLine = computed(() => {
   return coach.value?.text || s.caption || (s.phase === 'scanning' ? 'Hold your cube up and turn it slowly.' : '')
 })
 
+// ------------------------------------------------------------------ scan checklist
+// The coach only speaks now and then while scanning; this keeps the next step on screen.
+const SIDE_ORDER = ['W', 'Y', 'G', 'B', 'R', 'O']
+const SIDE_NAMES: Record<string, string> = { W: 'white', Y: 'yellow', R: 'red', O: 'orange', G: 'green', B: 'blue' }
+const scanGuide = computed(() => {
+  const s = snapshot.value
+  if (!s || s.phase !== 'scanning' || !gateDone.value) return null
+  const state = s.display_state ?? ''
+  const missing = s.missing ?? []
+  const faces = SIDE_ORDER.map((c) => {
+    if (missing.includes(c)) return { c, n: 0 }
+    const fi = [0, 1, 2, 3, 4, 5].find(i => state[i * 9 + 4] === c)
+    const n = fi === undefined ? 0 : [...state.slice(fi * 9, fi * 9 + 9)].filter(ch => ch !== '?').length
+    return { c, n }
+  })
+  const known = faces.reduce((a, f) => a + f.n, 0)
+  let next = ''
+  if (known && missing.length) next = `Next: show me the ${SIDE_NAMES[missing[0]!] ?? missing[0]} side`
+  else if (known) {
+    const low = faces.filter(f => f.n < 9).sort((a, b) => a.n - b.n)[0]
+    if (low) next = `Almost there: hold the ${SIDE_NAMES[low.c]} side steady for a second`
+  }
+  return { faces, next }
+})
+
 // ------------------------------------------------------------------ status
 const clients = computed(() => snapshot.value?.clients ?? {})
 // the web mic only captures while the AudioContext runs (after a reload it waits for a click)
 const micOn = computed(() => !voice.muted.value && (voice.micSourceSetting.value === 'web' ? micLive.value && voice.audioRunning.value : !!clients.value.device_mic))
 const soundPaused = computed(() => gateDone.value && !voice.audioRunning.value
   && (voice.voiceOutput.value === 'web' || voice.webMicWanted.value))
-const pausedHint = computed(() => voice.voiceOutput.value === 'web'
-  ? (voice.webMicWanted.value ? "Click anywhere to turn the coach's voice and the mic on" : "Click anywhere to turn the coach's voice on")
-  : 'Click anywhere to turn the mic on')
+// "Tap" on touch screens, "Click" with a mouse
+const touch = ref(false)
+onMounted(() => { touch.value = matchMedia('(pointer: coarse)').matches })
+const pausedHint = computed(() => {
+  const verb = touch.value ? 'Tap' : 'Click'
+  return voice.voiceOutput.value === 'web'
+    ? (voice.webMicWanted.value ? `${verb} anywhere to turn the coach's voice and the mic on` : `${verb} anywhere to turn the coach's voice on`)
+    : `${verb} anywhere to turn the mic on`
+})
 const micProblem = computed(() => gateDone.value && voice.webMicWanted.value && voice.micError.value
   ? `Mic unavailable: ${voice.micError.value}` : '')
 const glassesHint = computed(() => connected.value && !mock.value && snapshot.value && !clients.value.device)
@@ -175,6 +212,7 @@ function backToStart() {
   if (!gateDone.value) return
   gateDone.value = false
   settingsOpen.value = false
+  statusOpen.value = false
   showHistory.value = false
   autoSolve.value = false
 }
@@ -219,7 +257,7 @@ function onKey(e: KeyboardEvent) {
   if (e.key === ' ' || e.key === 'ArrowRight') { e.preventDefault(); command('next') }
   else if (e.key === 'ArrowLeft') { e.preventDefault(); command('back') }
   else if (e.key === 'r' || e.key === 'R') command('repeat')
-  else if (e.key === 'Escape') showHistory.value = false
+  else if (e.key === 'Escape') { statusOpen.value = false; showHistory.value = false }
 }
 onMounted(() => window.addEventListener('keydown', onKey))
 onBeforeUnmount(() => {
@@ -270,7 +308,19 @@ function measure() {
       else bottom = H - r.top + 18
     }
     if (!solvedShown.value || !cardReady.value) bottom = Math.max(bottom, Math.min(H * 0.24, 200)) // keep a stable floor
-    frame.value = { top, right, bottom, left: 0 }
+    // wide screens: when the "why" panel is open, the cube moves right to make room for it
+    // narrow screens: the cube starts below the collapsed panel (opened, it overlays the cube)
+    let left = 0, topWhy = top
+    const why = whyEl.value?.$el
+    const wr = moveCtx.value && why?.getBoundingClientRect ? why.getBoundingClientRect() : null
+    if (wr?.width) {
+      if (wide.value && whyOpen.value) left = wr.right + 16
+      else if (!wide.value && !whyOpen.value) topWhy = Math.max(top, wr.bottom + 12)
+    }
+    // wide screens: the open "Live vision" panel takes the right side
+    const fr = feedEl.value?.$el?.getBoundingClientRect?.()
+    if (wide.value && showCamera.value && fr?.width && !solvedShown.value) right = Math.max(right, W - fr.left + 16)
+    frame.value = { top: topWhy, right, bottom, left }
   })
 }
 let ro: ResizeObserver | undefined
@@ -290,6 +340,24 @@ watch(solvedShown, (on) => {
   else measure()
 })
 watch(wide, measure) // after the card has swapped in
+watch([whyOpen, () => !!moveCtx.value, showCamera, gateDone], () => nextTick(measure))
+// Side panels (left "Why", right "Live vision") are clamp(240px, 24vw, 320px) wide. If both open
+// would leave the cube less than 400px in the middle, opening one closes the other.
+function bothDontFit() {
+  const W = window.innerWidth
+  const panel = Math.min(320, Math.max(240, W * 0.24))
+  return W - 2 * (24 + panel + 16) < 400
+}
+watch(whyOpen, (on) => { if (on && showCamera.value && bothDontFit()) showCamera.value = false })
+watch(showCamera, (on) => { if (on && whyOpen.value && moveCtx.value && bothDontFit()) whyOpen.value = false })
+
+// close the status list on outside click
+const statusEl = ref<HTMLElement>()
+function onDocDown(e: PointerEvent) {
+  if (statusOpen.value && statusEl.value && !statusEl.value.contains(e.target as Node)) statusOpen.value = false
+}
+onMounted(() => document.addEventListener('pointerdown', onDocDown))
+onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocDown))
 </script>
 
 <template>
@@ -302,17 +370,26 @@ watch(wide, measure) // after the card has swapped in
         <span class="word">CubeVision</span>
       </div>
       <PhaseRail class="rail" :snap="snapshot" />
-      <div class="right">
-        <ul class="status" aria-label="Status">
-          <li v-for="s in statusItems" :key="s.key" :class="{ on: s.on, alarm: s.alarm }" :title="s.label" :aria-label="s.label">
+      <div ref="statusEl" class="right">
+        <button v-if="gateDone" type="button" class="stop" title="Stop: release the glasses and go back to Start (the solve is kept)" @click="stopSession">Stop</button>
+        <button type="button" class="status-btn" :aria-expanded="statusOpen" aria-label="Connection status" @click="statusOpen = !statusOpen">
+        <ul class="status">
+          <li v-for="s in statusItems" :key="s.key" :class="{ on: s.on, alarm: s.alarm }" :title="s.label">
             <svg v-if="s.key === 'link'" viewBox="0 0 16 16"><circle cx="8" cy="8" r="3" /></svg>
             <svg v-else-if="s.key === 'glasses'" viewBox="0 0 16 16"><circle cx="4.5" cy="9" r="2.6" /><circle cx="11.5" cy="9" r="2.6" /><path d="M7.1 8.6c.6-.5 1.2-.5 1.8 0M1.9 8.4 1 6.2M14.1 8.4 15 6.2" /></svg>
             <svg v-else-if="s.key === 'camera'" viewBox="0 0 16 16"><rect x="1.5" y="4" width="9" height="8" rx="2" /><path d="m10.5 7 4-2v6l-4-2" /></svg>
             <svg v-else viewBox="0 0 16 16"><rect x="5.5" y="1.5" width="5" height="8.5" rx="2.5" /><path d="M3 8a5 5 0 0 0 10 0M8 13v2" /></svg>
           </li>
         </ul>
-        <button v-if="gateDone" type="button" class="stop" title="Stop: release the glasses and go back to Start (the solve is kept)" @click="stopSession">Stop</button>
-        <button type="button" class="icon" :class="{ open: settingsOpen }" aria-label="Settings" aria-haspopup="dialog" :aria-expanded="settingsOpen" @click="settingsOpen = true">
+        </button>
+        <Transition name="pop">
+          <ul v-if="statusOpen" class="status-list" role="status">
+            <li v-for="s in statusItems" :key="s.key" :class="{ on: s.on, alarm: s.alarm }">
+              <i aria-hidden="true" />{{ s.label }}
+            </li>
+          </ul>
+        </Transition>
+        <button type="button" class="icon" :class="{ open: settingsOpen }" aria-label="Settings" aria-haspopup="dialog" :aria-expanded="settingsOpen" @click="statusOpen = false; settingsOpen = true">
           <svg viewBox="0 0 20 20"><path d="M3 6h8M15 6h2M3 14h2M9 14h8" /><circle cx="13" cy="6" r="2" /><circle cx="7" cy="14" r="2" /></svg>
         </button>
       </div>
@@ -333,6 +410,7 @@ watch(wide, measure) // after the card has swapped in
         <CoachCaption
           v-else key="caption"
           :main="mainLine" :move="next" :aside="aside" :user="userLine" :voice="voiceState" :alert="alert"
+          :scan="scanGuide"
         />
       </Transition>
     </footer>
@@ -350,11 +428,12 @@ watch(wide, measure) // after the card has swapped in
     </nav>
 
     <Transition name="fade">
-      <p v-if="soundPaused && !showCamera && !stepToast" key="sound" class="hint">{{ pausedHint }}</p>
-      <p v-else-if="micProblem && !showCamera && !stepToast" key="mic" class="hint">{{ micProblem }}</p>
-      <p v-else-if="glassesHint && !showCamera && !stepToast" key="glasses" class="hint">Glasses not connected</p>
+      <p v-if="soundPaused && !stepToast" key="sound" class="hint">{{ pausedHint }}</p>
+      <p v-else-if="micProblem && !stepToast" key="mic" class="hint">{{ micProblem }}</p>
+      <p v-else-if="glassesHint && !stepToast" key="glasses" class="hint">Glasses not connected</p>
     </Transition>
-    <CameraPip v-if="showCamera" class="pip" @close="showCamera = false" />
+    <MoveContext v-if="phase === 'solving'" ref="whyEl" v-model:open="whyOpen" class="why-pos" :ctx="moveCtx" />
+    <VisionFeed v-if="wide && gateDone" ref="feedEl" v-model:open="showCamera" class="feed-pos" />
     <Transition name="drawer">
       <ConversationDrawer v-if="showHistory" @close="showHistory = false" />
     </Transition>
@@ -441,6 +520,23 @@ watch(wide, measure) // after the card has swapped in
 }
 .stop:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); border-color: rgba(255, 255, 255, 0.24); }
 .icon svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.status-btn {
+  display: flex; align-items: center; height: 32px; padding: 0 8px; margin: 0 -8px 0 0;
+  border: 0; border-radius: 9px; background: transparent; cursor: pointer;
+  transition: background-color 0.2s;
+}
+.status-btn:hover, .status-btn[aria-expanded="true"] { background: rgba(255, 255, 255, 0.06); }
+.status-list {
+  position: absolute; top: 42px; right: 46px; z-index: 20; margin: 0; padding: 10px 14px;
+  list-style: none; display: grid; gap: 8px; white-space: nowrap;
+  background: #161618; border: 1px solid var(--header-border); border-radius: 12px;
+  font-size: 13px; color: var(--text-2);
+}
+.status-list li { display: flex; align-items: center; gap: 9px; }
+.status-list i { width: 7px; height: 7px; border-radius: 50%; background: var(--text-3); opacity: 0.6; }
+.status-list li.on i { background: var(--ok); opacity: 1; }
+.status-list li.alarm { color: var(--error); }
+.status-list li.alarm i { background: var(--error); opacity: 1; }
 
 /* ------------------------------------------------ bottom */
 .bottom {
@@ -465,7 +561,10 @@ watch(wide, measure) // after the card has swapped in
 }
 .icon.sm { width: 30px; height: 30px; border-radius: 8px; }
 .icon.sm svg { width: 18px; height: 18px; }
-.pip { position: absolute; left: var(--pad); bottom: var(--pad); z-index: 7; }
+.why-pos { position: absolute; left: var(--pad); top: calc(var(--pad) + 92px); z-index: 6; }
+.feed-pos { position: absolute; right: var(--pad); top: calc(var(--pad) + 92px); z-index: 6; }
+.solved .feed-pos { display: none; } /* the solved card uses the right side */
+@media (max-width: 760px) { .why-pos { left: var(--pad); right: var(--pad); top: calc(var(--pad) + 126px); width: auto; } }
 
 /* ------------------------------------------------ step toast */
 .toast {
@@ -534,7 +633,10 @@ watch(wide, measure) // after the card has swapped in
   .hint { left: 0; right: 0; bottom: auto; top: calc(var(--pad) + 96px); justify-content: center; font-size: 12px; }
 }
 @media (max-width: 640px) {
-  .controls { display: none; }
+  /* phones: Back / Repeat / Next centred under the instruction, with touch-sized buttons */
+  .controls { left: 50%; right: auto; transform: translateX(-50%); bottom: max(var(--pad), env(safe-area-inset-bottom)); gap: 6px; }
+  .controls .icon { width: 52px; height: 40px; }
+  .app.solving .bottom { padding-bottom: calc(max(var(--pad), env(safe-area-inset-bottom)) + 60px); }
   .status { gap: 8px; }
   .status li, .status svg { width: 14px; height: 14px; }
 }

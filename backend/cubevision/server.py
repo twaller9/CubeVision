@@ -38,6 +38,7 @@ from .assemble import FaceObservation, observation_of
 from .coach import Coach
 from .config import allow_large_ws_headers, env, load_env
 from .conversation import store as conversation
+from . import vision_view
 from .cube import FACES, FACE_TURNS, SOLVED, apply, centers
 from .diag import ScanRecorder
 from .eleven import ElevenSTT, ElevenTTS, estimate_seconds
@@ -122,7 +123,8 @@ class Hub:
         self.mic_on: dict[str, bool] = {}
         self.last_device_audio: dict[str, float] = {}
         self.stt: dict[str, ElevenSTT] = {}
-        self.locks: dict[str, asyncio.Lock] = {}
+        self.locks: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
+        self.vision_last: dict[str, dict] = {}   # vision_view.frame_summary of the last analysed frame
         self.last_clients: dict[str, dict] = {}
         self.audio_viewer: dict[str, WebSocket] = {}
         self.stats: dict[str, FrameStats] = {}
@@ -241,6 +243,9 @@ class Hub:
             snap["clients"]["link"] = link
         if sid in self.stats:
             snap["frames"] = self.stats[sid].to_dict()
+        # "Live vision" panel: the last analysed frame, and while scanning how sure each sticker is
+        snap["vision"] = {"last": self.vision_last.get(sid),
+                          "certainty": vision_view.scan_certainty(c.session.scan) if c.session.phase == "scanning" else None}
         return snap
 
     # ------------------------------------------------------------ output
@@ -267,7 +272,7 @@ class Hub:
             msg_noaudio = {"events": strip, "snapshot": snap}
         else:
             msg_noaudio = msg
-        lock = self.locks.setdefault(sid, asyncio.Lock())
+        lock = self._lock(sid)
         async with lock:
             # Concurrent, each bounded: a half-open socket (phone dropped off Wi-Fi) is closed
             # and dropped after SEND_TIMEOUT instead of freezing viewers, speech and frames (SM-12).
@@ -278,6 +283,16 @@ class Hub:
                      for ws in list(self.viewers.get(sid, ()))]
             if jobs:
                 await asyncio.gather(*jobs)
+
+    def _lock(self, sid: str) -> asyncio.Lock:
+        """Per-session send lock. An asyncio.Lock belongs to one event loop, so make a fresh
+        one if the loop changed (each test client runs its own loop; reusing the old lock
+        there raised "bound to a different event loop" or waited forever)."""
+        loop = asyncio.get_running_loop()
+        held = self.locks.get(sid)
+        if held is None or held[0] is not loop:
+            held = self.locks[sid] = (loop, asyncio.Lock())
+        return held[1]
 
     SEND_TIMEOUT = 2.0
 
@@ -813,6 +828,8 @@ async def _apply_stage(sid: str, faces: list[dict], rec: dict, meta: dict, t_wal
     was_scanning = sess.phase == "scanning"
     if diag is not None and "framing" in diag[1]:
         hub.coach(sid).note_framing(diag[1]["framing"])
+    hub.vision_last[sid] = vision_view.frame_summary(
+        faces, screen_rejected=bool(diag and diag[1].get("screen_rejected")))
     try:
         events = await hub.coach(sid).frame(_parse_faces(faces))
     except Exception:
@@ -1272,7 +1289,9 @@ async def _live_scan(session: str, delay: float, scramble: str | None = None):
             for i in range(0, len(cells), 2):
                 seen.update(cells[i:i + 2])
                 grid = [[view["grid"][r][c_] if (r, c_) in seen else None for c_ in range(3)] for r in range(3)]
-                events = await c.frame(_parse_faces([{"grid": grid, "up": view["up"]}]))
+                obs = {"grid": grid, "up": view["up"]}
+                hub.vision_last[session] = vision_view.frame_summary([obs])
+                events = await c.frame(_parse_faces([obs]))
                 if not events:
                     await hub.emit(session, [])
                 if sess.phase != "scanning":

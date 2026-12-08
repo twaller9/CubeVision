@@ -4,6 +4,9 @@ import math
 import random
 
 import numpy as np
+import pytest
+
+pytest.importorskip("cv2")  # the vision extras (requirements-vision.txt)
 
 from cubevision.assemble import DEFAULT_SCAN_CONFIG, FaceObservation, ScanBuffer, observation_of
 from cubevision.cube import FACES
