@@ -51,14 +51,18 @@ type Coach = {
 };
 const EMPTY_COACH: Coach = { phase: 'idle', step: '', instruction: '', caption: '', stickers: 0, note: '' };
 
+/** Public tunnel hosts: always TLS on the standard port, never `ws://host:8000`. */
+const TUNNEL_HOST = /\.(trycloudflare\.com|cfargotunnel\.com|ngrok-free\.app|ngrok\.app|ngrok\.io)$/i;
+
 /**
  * Accepts `host`, `host:8000`, `ws://host:8000`, `http://host:8000/…` and returns
  * `ws://host:8000/ws/device?session=default` (keeping any explicit path/query).
+ * `wss://` / `https://` (and a bare tunnel host name) give `wss://host/ws/device?...`, no port added.
  */
 function normaliseServerUrl(input: string): string | null {
   const m = input.trim().match(/^(?:(wss?|https?):\/\/)?([^/?#\s]+)(\/[^?#\s]*)?(\?[^#\s]*)?$/i);
   if (!m) return null;
-  const scheme = (m[1] ?? 'ws').toLowerCase();
+  const scheme = (m[1] ?? (TUNNEL_HOST.test(m[2]) ? 'wss' : 'ws')).toLowerCase();
   const secure = scheme === 'wss' || scheme === 'https';
   let host = m[2];
   const hasPort = /^\[.*\]:\d+$/.test(host) || /^[^\[\]:]+:\d+$/.test(host);
@@ -68,9 +72,11 @@ function normaliseServerUrl(input: string): string | null {
   return `${secure ? 'wss' : 'ws'}://${host}${path}${query}`;
 }
 
-/** Short form for display: host:port only. */
+/** Short form for display: host:port, or wss://host for a secure address. The secure scheme is
+ * kept because this text is what Connect / Reconnect reads back: without it a secure address
+ * came back as ws://host:8000. */
 function shortUrl(url: string): string {
-  return withoutToken(url).replace(/^wss?:\/\//, '').replace(/\/ws\/device\?session=default$/, '');
+  return withoutToken(url).replace(/^ws:\/\//i, '').replace(/\/ws\/device\?session=default$/, '');
 }
 
 type PermResult = 'granted' | 'denied' | 'blocked';

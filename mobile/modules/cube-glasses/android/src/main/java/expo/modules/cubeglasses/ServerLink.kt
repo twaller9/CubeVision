@@ -31,7 +31,7 @@ class ServerLink(
     // backlog that drops the *oldest* audio, so after a stall we resume close to real time.
     private const val MAX_QUEUED_AUDIO_BYTES = 384 * 1024L
     private const val MAX_AUDIO_BACKLOG_CHUNKS = 10 // ~1 s
-    const val APP_VERSION = "2.5.1"
+    const val APP_VERSION = "2.5.2"
     private const val CLOCK_PING_MS = 5000L
   }
 
