@@ -20,6 +20,8 @@ import com.meta.wearable.dat.core.session.DeviceSession
 import com.meta.wearable.dat.core.session.DeviceSessionState
 import com.meta.wearable.dat.core.types.Permission
 import com.meta.wearable.dat.core.types.PermissionStatus
+import com.meta.wearable.dat.core.types.RegistrationError
+import com.meta.wearable.dat.core.types.RegistrationState
 import com.meta.wearable.dat.core.types.WearablesError
 import com.meta.wearable.dat.mockdevice.MockDeviceKit
 import com.meta.wearable.dat.mockdevice.api.GlassesModel
@@ -32,6 +34,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -45,11 +49,15 @@ class GlassesController(
     private val context: Context,
     private val scope: CoroutineScope,
     private val emit: (String, Map<String, Any?>) -> Unit,
-    private val onJpeg: (ByteArray) -> Unit,
+    private val onJpeg: (ByteArray) -> Boolean,
+    /** server clock minus phone clock (ms), or null while unknown. */
+    private val clockOffsetMs: () -> Long? = { null },
 ) {
   companion object {
     private const val TAG = "CubeGlasses"
     private const val PREVIEW_INTERVAL_MS = 700L
+    private const val JPEG_QUALITY = 75
+    const val DEFAULT_SEND_FPS = 15
   }
 
   private var initialized = false
@@ -57,15 +65,52 @@ class GlassesController(
   private var camera: Camera? = null
   private val jobs = mutableListOf<Job>()
   private var mockGlasses: MockGlasses? = null
+  @Volatile private var knownRegistered = false
 
-  @Volatile var sendIntervalMs = 200L
-  @Volatile private var lastSent = 0L
+  @Volatile var sendIntervalMs = 1000L / DEFAULT_SEND_FPS
+  private var quality = VideoQuality.MEDIUM
+
+  /** Change how many frames per second go to the server, live. 15 = every glasses frame. */
+  fun setSendFps(fps: Int) {
+    sendIntervalMs = (1000.0 / fps.coerceIn(1, 30)).toLong()
+  }
+  private var nextDue = 0L
   @Volatile private var lastPreview = 0L
+
+  // Frame-path counters, read once a second by the module (onStats) and sent to the server
+  // in each frame's metadata.
+  private val glassesFrames = java.util.concurrent.atomic.AtomicInteger(0)
+  private val linkDrops = java.util.concurrent.atomic.AtomicInteger(0)
+  @Volatile var glassesFps = 0
+    private set
+  @Volatile var sentFps = 0
+    private set
+  private var seq = 0L
+  private var lastW = 0
+  private var lastH = 0
+
+  /** Called once a second: (glasses fps, frames dropped because the link was busy). */
+  fun takeStats(sent: Int): Pair<Int, Int> {
+    glassesFps = glassesFrames.getAndSet(0)
+    sentFps = sent
+    return glassesFps to linkDrops.getAndSet(0)
+  }
 
   // ------------------------------------------------------------------ setup
 
+  /** REGISTERED as soon as either the SDK or the Meta AI app says so. */
+  fun registrationState(): String {
+    val state = Wearables.registrationState.value
+    return if (knownRegistered && state != RegistrationState.UNREGISTERING) "REGISTERED" else state.name
+  }
+
+  private fun emitRegistration() = emit("onRegistration", mapOf("state" to registrationState()))
+
   fun initialize(): String {
-    if (initialized) return "ok"
+    if (initialized) {
+      emitRegistration() // the screen may have been recreated and missed the first one
+      return "ok"
+    }
     if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) !=
         PackageManager.PERMISSION_GRANTED) {
       return "error: Bluetooth permission is needed to talk to the glasses"
@@ -76,16 +121,42 @@ class GlassesController(
     }
     initialized = true
     scope.launch {
-      Wearables.registrationState.collect { emit("onRegistration", mapOf("state" to it.name)) }
+      Wearables.registrationState.collect {
+        if (it == RegistrationState.REGISTERED) knownRegistered = true
+        if (it == RegistrationState.UNREGISTERING) knownRegistered = false
+        emitRegistration()
+      }
     }
     scope.launch { Wearables.devices.collect { emit("onDevices", mapOf("count" to it.size)) } }
     scope.launch {
       Wearables.registrationErrorStream.collect {
-        status("Registration error: ${it.description}")
+        when (it) {
+          // The SDK only reports REGISTERED once it has seen the glasses; until then a tap on
+          // "Link" is answered with ALREADY_REGISTERED. That's not an error: we are linked.
+          RegistrationError.ALREADY_REGISTERED -> {
+            knownRegistered = true
+            emitRegistration()
+            status("")
+          }
+          RegistrationError.ALREADY_UNREGISTERED -> {
+            knownRegistered = false
+            emitRegistration()
+            status("")
+          }
+          else -> status("Registration error: ${it.description}")
+        }
       }
     }
     return "ok"
   }
+
+  /** SDK initialised and glasses linked (or mock glasses on): a server `start` may start streaming. */
+  fun readyToStream(): Boolean =
+      initialized && (mockGlasses != null || registrationState() == "REGISTERED")
+
+  /** Glasses camera already allowed in the Meta AI app (no UI needed to start). */
+  suspend fun cameraGranted(): Boolean =
+      Wearables.checkPermissionStatus(Permission.CAMERA).getOrNull() == PermissionStatus.Granted
 
   fun startRegistration(activity: ComponentActivity) = Wearables.startRegistration(activity)
 
@@ -142,10 +213,12 @@ class GlassesController(
 
   // ------------------------------------------------------------------ streaming
 
-  fun startStreaming(fps: Int): String {
+  /** [videoQuality]: "medium" (504x896) or "high" (720x1280). */
+  fun startStreaming(fps: Int, videoQuality: String): String {
     // A tap on "Start" always begins from a clean slate, even if an old session is stuck.
     if (session != null) stopStreaming()
-    sendIntervalMs = (1000.0 / fps.coerceIn(1, 15)).toLong()
+    setSendFps(fps)
+    quality = if (videoQuality.equals("high", ignoreCase = true)) VideoQuality.HIGH else VideoQuality.MEDIUM
     var result = "ok"
     Wearables.createSession(AutoDeviceSelector())
         .onSuccess { created ->
@@ -186,7 +259,7 @@ class GlassesController(
   private fun startCamera(s: DeviceSession) {
     s.addCamera(
             StreamConfiguration(
-                videoQuality = VideoQuality.MEDIUM, // 504x896: enough pixels per sticker
+                videoQuality = quality, // MEDIUM 504x896 is enough per sticker; HIGH 720x1280
                 frameRate = 15,
                 compressVideo = false, // decoded I420 frames we can JPEG-encode
             ),
@@ -194,7 +267,15 @@ class GlassesController(
         .onSuccess { cam ->
           camera = cam
           val stream = cam.stream
-          jobs += scope.launch(Dispatchers.Default) { stream.videoStream.collect { onFrame(it) } }
+          // The SDK buffers up to 30 frames (2 s) for a slow collector; conflate so we always
+          // look at the newest frame and never encode a stale one.
+          jobs +=
+              scope.launch(Dispatchers.Default) {
+                stream.videoStream
+                    .onEach { glassesFrames.incrementAndGet() }
+                    .conflate()
+                    .collect { onFrame(it) }
+              }
           jobs +=
               scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 // The flow replays STOPPED on subscribe, so only a STOPPED/CLOSED after the
@@ -226,19 +307,33 @@ class GlassesController(
   private fun onFrame(frame: VideoFrame) {
     if (frame.isCompressed) return
     val now = SystemClock.elapsedRealtime()
-    val send = now - lastSent >= sendIntervalMs
+    val wall = System.currentTimeMillis()
+    // Pace by due time with half a glasses frame of slack, so 10 fps from a 15 fps source
+    // really is 10 (2 of every 3 frames), not 7.5.
+    val interval = sendIntervalMs
+    val send = now >= nextDue - 33
     val preview = now - lastPreview >= PREVIEW_INTERVAL_MS
     if (!send && !preview) return
+    if (send) nextDue = maxOf(nextDue + interval, now - interval + 1)
+    if (frame.width != lastW || frame.height != lastH) {
+      lastW = frame.width
+      lastH = frame.height
+      Log.i(TAG, "glasses frames ${frame.width}x${frame.height}, requested ${quality.name} @15 fps")
+    }
     val jpeg =
         try {
-          FrameEncoder.i420ToJpeg(frame.buffer, frame.width, frame.height, 75)
+          val t0 = SystemClock.elapsedRealtime()
+          val off = clockOffsetMs()
+          val head = meta(wall + (off ?: 0L), off != null, frame)
+          val j = FrameEncoder.i420ToJpeg(frame.buffer, frame.width, frame.height, JPEG_QUALITY, head)
+          lastEncodeMs = SystemClock.elapsedRealtime() - t0
+          j
         } catch (t: Throwable) {
           Log.w(TAG, "frame encode failed", t)
           null
         } ?: return
     if (send) {
-      lastSent = now
-      onJpeg(jpeg)
+      if (!onJpeg(jpeg)) linkDrops.incrementAndGet()
     }
     if (preview) {
       lastPreview = now
@@ -251,6 +346,22 @@ class GlassesController(
           ),
       )
     }
+  }
+
+  @Volatile private var lastEncodeMs = 0L
+
+  /**
+   * Frame metadata for the server (JPEG comment "CVM1" + JSON): when the SDK handed us the
+   * frame, on the server's clock if synced; the previous frame's encode time; rates.
+   */
+  private fun meta(t: Long, synced: Boolean, frame: VideoFrame): ByteArray {
+    seq++
+    val json =
+        """{"app":"${ServerLink.APP_VERSION}","seq":$seq,"t":$t,"enc":$lastEncodeMs,""" +
+            """"clock_synced":$synced,"glasses_fps":$glassesFps,"send_fps":$sentFps,""" +
+            """"quality":"${quality.name.lowercase()}","w":${frame.width},"h":${frame.height},""" +
+            """"pts_us":${frame.presentationTimeUs}}"""
+    return ("CVM1" + json).toByteArray(Charsets.UTF_8)
   }
 
   fun stopStreaming() {

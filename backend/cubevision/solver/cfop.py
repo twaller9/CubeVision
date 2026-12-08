@@ -57,6 +57,7 @@ class Step:
     say: str = ""              # short text for speech output
     case: str = ""
     learn_more: str = ""
+    slot: str = ""             # f2l only: FR | FL | BL | BR (solving frame)
 
 
 @dataclass
@@ -189,6 +190,7 @@ def solve(state: str, cross_color: str = "W", front_color: str | None = None,
                          f"{edge_desc}) and insert them together into the {SLOT_NAMES[slot]} slot. " + " ".join(tips)),
             say=f"Pair {n}, {SLOT_NAMES[slot]}: " + _speech(alg),
             learn_more="Intuitive F2L: join the corner and edge in the top layer, hide the pair, then insert.",
+            slot=slot,
         ))
         fs = apply(fs, mv)
         solved_slots.append(slot)

@@ -7,6 +7,13 @@
   <!-- Only used by "mock glasses" mode (phone camera stands in for the glasses) -->
   <uses-permission android:name="android.permission.CAMERA" />
   <uses-feature android:name="android.hardware.camera" android:required="false" />
+  <!-- Keeps the relay running with the screen off (RelayService) -->
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <uses-permission android:name="android.permission.WAKE_LOCK" />
+  <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
   <application>
     <!-- Meta Wearables Device Access Toolkit. "0" works in Developer Mode (Meta AI app >
@@ -14,5 +21,10 @@
          Wearables Developer Center here. -->
     <meta-data android:name="com.meta.wearable.mwdat.APPLICATION_ID" android:value="0" />
     <meta-data android:name="com.meta.wearable.mwdat.CLIENT_TOKEN" android:value="0" />
+
+    <service
+        android:name="expo.modules.cubeglasses.RelayService"
+        android:exported="false"
+        android:foregroundServiceType="microphone|connectedDevice" />
   </application>
 </manifest>

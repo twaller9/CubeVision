@@ -105,9 +105,13 @@ def test_server_rest_and_ws():
     with c.websocket_connect("/ws/device?session=t1") as ws:
         ws.send_json({"type": "hello"})
         assert ws.receive_json()["type"] == "welcome"
+        assert ws.receive_json()["type"] == "settings"       # v2: settings right after welcome
         ws.send_json({"type": "observations", "faces": [observation_of(st, f, rng.randrange(4)) for f in FACES]})
-        got = [ws.receive_json() for _ in range(2)]
-        assert got[0]["type"] == "solution" and got[1]["type"] == "step"
+        got = []
+        while "move" not in got:
+            got.append(ws.receive_json()["type"])
+        got = [t for t in got if t not in ("speech", "voice", "stop_audio")]
+        assert got[:3] == ["solution", "step", "move"], got
         ws.send_bytes(b"\x01" + b"notajpeg")  # null vision -> no events, must not crash
     r = c.post("/api/sim1/simulate", json={"action": "scramble"}).json()
     assert r["snapshot"]["phase"] == "solving"
@@ -141,8 +145,12 @@ def test_partial_scan_state_and_live_progress():
                 assert all(a == "?" or a == b for a, b in zip(disp, st))
     assert "scan_error" not in types
     assert sess.phase == "solving"
-    # after solving starts, the 3D view shows the scanned cube in the same orientation
-    assert sess.snapshot()["display_state"] == st
+    # after solving starts, the 3D view shows the cube the way the user holds it to solve
+    # (PROTOCOL v2: the solving frame), which is the scanned cube turned by rotation_from_scan
+    snap = sess.snapshot()
+    assert snap["display_state"] == sess.solution.start_state
+    rot = snap["orientation"]["rotation_from_scan"]
+    assert (apply(st, rot) if rot else st) == snap["display_state"]
 
 
 def test_live_scan_endpoint():

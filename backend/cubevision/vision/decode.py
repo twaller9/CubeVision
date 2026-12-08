@@ -34,12 +34,14 @@ class FaceDet:
     lattice: np.ndarray            # (16, 2) image coords
     probs: np.ndarray              # (9, 7) per sticker, lattice order
     score: float = 1.0             # detector confidence
+    sharpness: float | None = None # focus / motion-blur measure of the unwarped face (plugin.face_sharpness)
     # filled by decode
     letter: str | None = None
     k_abs: int | None = None
     center_inferred: bool = False
     grid: list[list[str]] = field(default_factory=list)
     conf: list[list[float]] = field(default_factory=list)
+    post: list = field(default_factory=list)   # 3x3 of 6 colour probs x visibility (None = unreadable)
 
 
 @dataclass
@@ -50,6 +52,7 @@ class DecodeConfig:
     use_pieces: bool = True
     max_faces: int = 5
     ambiguity_margin: float = 2.0   # log-lik margin for an inferred face letter to count as certain
+    refined_probs: bool = True      # emit the piece-refined distributions as "probs" (else the raw CNN ones)
 
 
 def _centre_scores(p: np.ndarray) -> np.ndarray:
@@ -192,23 +195,27 @@ def decode(faces: list[FaceDet], cfg: DecodeConfig | None = None) -> list[FaceDe
     # 5. contract
     out = []
     for fi, f in enumerate(faces):
-        grid, conf = [], []
+        grid, conf, posts = [], [], []
         for r in range(3):
-            row, crow = [], []
+            row, crow, prow = [], [], []
+            posts.append(prow)
             for c in range(3):
                 i = r * 3 + c
                 p = f.probs[i]
                 if i == 4:
                     row.append(COLOUR_OF_FACE[f.letter])
                     crow.append(round(float(max(1 - p[OCCLUDED], 0.5) if not f.center_inferred else 0.5), 3))
+                    prow.append(None)
                     continue
                 if p[OCCLUDED] >= cfg.occ_thresh:
                     row.append("?")
                     crow.append(0.0)
+                    prow.append(None)
                     continue
-                post = refined.get((fi, i))
+                post = refined.get((fi, i)) if cfg.refined_probs else None
                 if post is None:
                     post = p[:6] / max(p[:6].sum(), 1e-9)
+                prow.append([round(float(v), 4) for v in post * (1 - p[OCCLUDED])])
                 k = int(np.argmax(post))
                 cf = float(post[k] * (1 - p[OCCLUDED]))
                 if cf < cfg.conf_floor:
@@ -219,7 +226,7 @@ def decode(faces: list[FaceDet], cfg: DecodeConfig | None = None) -> list[FaceDe
                     crow.append(round(cf, 3))
             grid.append(row)
             conf.append(crow)
-        f.grid, f.conf = grid, conf
+        f.grid, f.conf, f.post = grid, conf, posts
         known = sum(ch != "?" for rr in grid for ch in rr)
         if known >= cfg.min_known:
             out.append(f)
@@ -228,6 +235,7 @@ def decode(faces: list[FaceDet], cfg: DecodeConfig | None = None) -> list[FaceDe
 
 def to_contract(f: FaceDet, scale: float = 1.0) -> dict:
     d = {"grid": f.grid, "confidence": f.conf, "center_inferred": f.center_inferred,
+         "probs": f.post or None,
          "quad": [[round(float(f.lattice[i][0] * scale), 1), round(float(f.lattice[i][1] * scale), 1)] for i in CORNERS]}
     if f.k_abs is not None:
         nb = {e: COLOUR_OF_FACE[NEIGHBOURS[f.letter][(f.k_abs + i) % 4]] for i, e in enumerate(EDGE_NAMES)}

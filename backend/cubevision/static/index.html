@@ -171,8 +171,9 @@ async function runAll() {
   }
 }
 function log(ev) {
-  if (ev.say) $('say').textContent = ev.say;
-  const short = {...ev}; delete short.solution; delete short.step; delete short.snapshot;
+  if (ev.type === 'speech') $('say').textContent = ev.text;
+  else if (ev.say) $('say').textContent = ev.say;
+  const short = {...ev}; delete short.audio_b64; delete short.solution; delete short.step; delete short.snapshot;
   const line = document.createElement('div');
   line.textContent = JSON.stringify(short);
   $('log').prepend(line);
@@ -182,7 +183,7 @@ function render(s) {
   $('phase').textContent = s.phase;
   const sol = s.solution;
   if (!sol) { $('steps').innerHTML = ''; $('orient').textContent = 'Scan the cube to get a solution.'; return; }
-  $('orient').textContent = `${sol.orientation.say} ${sol.total_moves} moves.`;
+  $('orient').textContent = `${sol.total_moves} moves.`;
   let moveCount = 0;
   $('steps').innerHTML = sol.steps.map((st, i) => {
     const start = moveCount; moveCount += st.moves.length;

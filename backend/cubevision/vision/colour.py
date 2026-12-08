@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import deque
 from pathlib import Path
 
 import cv2
@@ -101,6 +102,93 @@ class SessionCalibrator:
         col = out[:, :6] * np.exp(self.weight * loglik)
         s = col.sum(1, keepdims=True)
         out[:, :6] = col / np.maximum(s, 1e-9) * out[:, :6].sum(1, keepdims=True)
+        return out
+
+
+class RedOrangeSplit:
+    """Tells red from orange *relative to each other* within a session.
+
+    From a single 32x32 patch red and orange are only an absolute hue apart, and that hue moves
+    with the light and the camera's white balance: the orange of one room is the red of
+    another (measured: orange at OpenCV hue 6 in one office scan, red at hue 5-15 in the warm
+    video). Within one session, though, the two always sit in two tight clusters about 11 hue
+    units apart. So: collect the Lab hue angle of every sticker the CNN calls red or orange;
+    once those angles clearly form two clusters, the split between them decides red vs orange
+    (the CNN's combined red+orange probability is kept, only its division changes). Until both
+    colours have been seen, the CNN's own answer stands.
+    """
+
+    def __init__(self, keep: int = 3000, min_each: int = 45, min_frac: float = 0.08, min_sep: float = 12.0,
+                 min_ratio: float = 3.0, tau: float = 2.5, chroma_min: float = 38.0, refit_every: int = 45):
+        self.keep, self.min_each, self.min_frac = keep, min_each, min_frac
+        self.min_sep, self.min_ratio, self.tau, self.chroma_min = min_sep, min_ratio, tau, chroma_min
+        self.refit_every = refit_every
+        self.reset()
+
+    def reset(self):
+        self.angles: deque[float] = deque(maxlen=self.keep)
+        self.split: float | None = None        # Lab hue angle (degrees) between the red and the orange cluster
+        self.centres: tuple[float, float] | None = None
+        self._since = 0
+
+    @staticmethod
+    def hue(lab: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """(N, 3) OpenCV 8-bit Lab -> hue angle in degrees (red ~ 30-45, orange ~ 50-70, yellow > 80), chroma."""
+        a, b = lab[:, 1] - 128.0, lab[:, 2] - 128.0
+        return np.degrees(np.arctan2(b, a)), np.hypot(a, b)
+
+    def _candidates(self, probs: np.ndarray, lab: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        ang, chroma = self.hue(lab)
+        ro = probs[:, COLOURS.index("R")] + probs[:, COLOURS.index("O")]
+        return ang, (ro >= 0.6) & (chroma >= self.chroma_min) & (ang > -20) & (ang < 80)
+
+    def update(self, probs: np.ndarray, lab: np.ndarray) -> None:
+        """probs: the CNN's own (N, 7), before `apply`."""
+        ang, m = self._candidates(probs, lab)
+        if not m.any():
+            return
+        self.angles.extend(float(v) for v in ang[m])
+        self._since += int(m.sum())
+        if self._since >= self.refit_every:
+            self._since = 0
+            self._fit()
+
+    def _fit(self) -> None:
+        x = np.fromiter(self.angles, float)
+        if len(x) < 2 * self.min_each:
+            return
+        lo, hi = np.percentile(x, [15, 85])
+        for _ in range(12):                                   # 1-D 2-means
+            cut = (lo + hi) / 2
+            a, b = x[x < cut], x[x >= cut]
+            if not len(a) or not len(b):
+                break
+            lo, hi = float(a.mean()), float(b.mean())
+        else:
+            n_min = min(len(a), len(b))
+            spread = math.sqrt((a.var() * len(a) + b.var() * len(b)) / len(x))
+            if (n_min >= self.min_each and n_min >= self.min_frac * len(x) and hi - lo >= self.min_sep
+                    and (hi - lo) / max(spread, 1e-6) >= self.min_ratio):
+                # put the split in the gap, weighted by how tight each cluster is
+                sa, sb = max(float(a.std()), 0.5), max(float(b.std()), 0.5)
+                self.split = lo + (hi - lo) * sa / (sa + sb)
+                self.centres = (lo, hi)
+                return
+        # (a split found earlier stays: the user may simply be looking at one of the two colours)
+
+    def apply(self, probs: np.ndarray, lab: np.ndarray) -> np.ndarray:
+        if self.split is None:
+            return probs
+        ang, chroma = self.hue(lab)
+        r, o = COLOURS.index("R"), COLOURS.index("O")
+        mass = probs[:, r] + probs[:, o]
+        m = (mass >= 0.3) & (chroma >= self.chroma_min) & (ang > -20) & (ang < 80)
+        if not m.any():
+            return probs
+        w = 1.0 / (1.0 + np.exp(-(ang[m] - self.split) / self.tau))        # P(orange | red or orange)
+        out = probs.copy()
+        out[m, o] = mass[m] * w
+        out[m, r] = mass[m] * (1 - w)
         return out
 
 

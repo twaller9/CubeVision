@@ -1,30 +1,30 @@
-"""CubeVision web app: receives frames from the phone relay, runs vision + cube
-logic + coaching, and sends instructions back to the glasses.
+"""CubeVision backend: receives frames and mic audio from the phone relay (glasses) and the
+web app, runs vision + cube logic + the voice coach, and sends events back.
 
 Run:  uvicorn cubevision.server:app --host 0.0.0.0 --port 8000
 
-Device WebSocket protocol  (/ws/device?session=default)
-  phone -> server, binary:  1 byte kind + payload
-        0x01 + JPEG bytes          one camera frame from the glasses
-        0x02 + PCM16 mono 16 kHz   microphone audio chunk (for speech-to-speech)
-  phone -> server, text JSON:
-        {"type": "hello", "device": "...", "app_version": "..."}
-        {"type": "reset"}
-        {"type": "config", "level": "full"|"2look", "cross_color": "W"}
-        {"type": "observations", "faces": [...]}       # bypass vision (testing)
-        {"type": "load_state", "state": "<54 colour chars>"}
-        {"type": "clear_conversation"}
-  server -> phone, text JSON events, e.g.
-        {"type": "step", "say": "...", "step": {...}, "audio_b64": "...", "audio_format": "mp3"}
-        The phone plays audio_b64 if present, otherwise speaks "say" with on-device TTS.
+The wire protocol (v2) is documented in ../PROTOCOL.md:
+  WS /ws/device?session=default   phone relay: binary 0x01+JPEG / 0x02+PCM16, JSON commands;
+                                  receives each event as its own JSON message
+  WS /ws/viewer?session=default   web app: receives {"events": [...], "snapshot": {...}}
+
+Services (keys from the environment or a .env file found upward from backend/):
+  ELEVENLABS_API_KEY   speech-to-text (realtime Scribe) and text-to-speech
+  OPENAI_API_KEY       answers to questions (gpt-6-luna)
+  CUBEVISION_VISION    vision plug-in (default: built-in model if backend/models has weights; "none" = off)
+  CUBEVISION_SPEECH    legacy speech plug-in (used for TTS / mic audio when ElevenLabs isn't configured)
+Without keys the server still runs: a text-only coach.
 """
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import logging
 import random
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -33,76 +33,302 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from .assemble import FaceObservation, observation_of
+from .coach import Coach
+from .config import allow_large_ws_headers, env, load_env
 from .conversation import store as conversation
 from .cube import FACES, FACE_TURNS, SOLVED, apply, centers
+from .diag import ScanRecorder
+from .eleven import ElevenSTT, ElevenTTS, estimate_seconds
+from .llm import OpenAILLM
 from .pieces import validate
-from .plugins import load_speech, load_vision
+from .plugins import NullSpeech, NullVision, load_speech, load_vision
 from .solver.cfop import DEFAULT_SCHEME, solve
 from .tracker import Session
 
 log = logging.getLogger("cubevision")
 logging.basicConfig(level=logging.INFO)
 
-app = FastAPI(title="CubeVision")
-# The Nuxt web app (frontend/, port 3000) calls the REST API from another origin.
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+load_env()
+allow_large_ws_headers()
 vision = load_vision()
-speech = load_speech()
+recorder = ScanRecorder()       # scan diagnostics (cubevision/diag.py), data/diagnostics/
+recorder.info = {"vision": type(vision).__name__}
+
+
+def _set_torch_threads():
+    """Vision runs one frame at a time on its own thread. On this 4P+8E-core CPU, 6 intra-op
+    threads were as fast as 12 alone and much steadier under load (12 waits on busy E-cores and
+    starves the event loop / speech). CUBEVISION_TORCH_THREADS overrides; 0 = torch default."""
+    import sys
+    torch = sys.modules.get("torch")
+    n = int(env("CUBEVISION_TORCH_THREADS") or 6)
+    if torch is not None and n > 0:
+        torch.set_num_threads(n)
+
+
+_set_torch_threads()
+speech = load_speech()          # legacy plug-in (NullSpeech unless CUBEVISION_SPEECH is set)
+LEGACY_SPEECH = bool(env("CUBEVISION_SPEECH"))
 
 FRAME, AUDIO = 0x01, 0x02
+DEFAULT_SETTINGS = {"voice_output": "web", "mic_source": "glasses", "level": "2look", "mic": "on"}
+SETTING_VALUES = {"voice_output": ("web", "glasses"), "mic_source": ("glasses", "web"), "level": ("2look", "full"),
+                  "mic": ("on", "off")}      # mic off = one-way coach: nothing the user says is listened to
+
+
+class PluginTTS:
+    """TTS through a legacy CUBEVISION_SPEECH plug-in's speak()."""
+
+    def __init__(self, sp):
+        self.sp = sp
+        self.audio_format = getattr(sp, "audio_format", "mp3")
+
+    async def synth(self, text: str, sid: str | None = None) -> bytes | None:
+        try:
+            return await self.sp.speak(sid or "default", text)
+        except Exception:
+            log.exception("speech.speak failed")
+            return None
+
+    def duration(self, audio, text):
+        return estimate_seconds(text)
 
 
 class Hub:
-    def __init__(self):
-        self.sessions: dict[str, Session] = {}
+    def __init__(self, tts=None, llm=None, stt_key: str = "", clock=None, vision_enabled: bool = False):
+        self.tts, self.llm, self.stt_key, self.clock = tts, llm, stt_key, clock
+        self.vision_enabled = vision_enabled
+        self.coaches: dict[str, Coach] = {}
         self.devices: dict[str, set[WebSocket]] = {}
         self.viewers: dict[str, set[WebSocket]] = {}
-        self.audio_viewers: set[WebSocket] = set()  # viewers that play agent speech
+        self.settings: dict[str, dict] = {}
         self.busy: dict[str, bool] = {}
+        self.last_frame: dict[str, float] = {}
+        self.mic_on: dict[str, bool] = {}
+        self.last_device_audio: dict[str, float] = {}
+        self.stt: dict[str, ElevenSTT] = {}
+        self.locks: dict[str, asyncio.Lock] = {}
+        self.last_clients: dict[str, dict] = {}
+        self.audio_viewer: dict[str, WebSocket] = {}
+        self.stats: dict[str, FrameStats] = {}
+        self.pipes: dict[str, FramePipe] = {}
+        self.started: dict[str, bool] = {}     # Start pressed on the phone or the web app (shared)
+
+    def frame_stats(self, sid: str) -> "FrameStats":
+        st = self.stats.get(sid)
+        if st is None:
+            st = self.stats[sid] = FrameStats()
+        return st
+
+    # ------------------------------------------------------------ state
+    def coach(self, sid: str) -> Coach:
+        if sid not in self.coaches:
+            st = self.get_settings(sid)
+            sess = Session(scheme=dict(DEFAULT_SCHEME), level=st["level"])
+            self.coaches[sid] = Coach(sid, sess, lambda evs, sid=sid: self.emit(sid, evs), tts=self.tts,
+                                      llm=self.llm, clock=self.clock, vision_enabled=self.vision_enabled)
+            if hasattr(self.coaches[sid], "on_reset"):     # SM-19: coach-side hook, if present
+                self.coaches[sid].on_reset = _reset_vision
+        return self.coaches[sid]
 
     def session(self, sid: str) -> Session:
-        if sid not in self.sessions:
-            self.sessions[sid] = Session(scheme=dict(DEFAULT_SCHEME))
-        return self.sessions[sid]
+        return self.coach(sid).session
 
+    def get_settings(self, sid: str) -> dict:
+        return self.settings.setdefault(sid, dict(DEFAULT_SETTINGS))
+
+    def voice_flags(self) -> dict:
+        return {"stt": bool(self.stt_key) or (LEGACY_SPEECH and hasattr(speech, "on_audio")),
+                "tts": self.tts is not None, "llm": self.llm is not None}
+
+    def clients(self, sid: str) -> dict:
+        now = time.monotonic()
+        return {"device": bool(self.devices.get(sid)),
+                "camera": now - self.last_frame.get(sid, -1e9) < 2.0,
+                "device_mic": self.get_settings(sid)["mic"] == "on" and (
+                    bool(self.mic_on.get(sid)) or now - self.last_device_audio.get(sid, -1e9) < 2.0),
+                "viewers": len(self.viewers.get(sid, ()))}
+
+    def snapshot(self, sid: str) -> dict:
+        c = self.coach(sid)
+        snap = c.session.snapshot()
+        snap["settings"] = dict(self.get_settings(sid))
+        snap["clients"] = self.clients(sid)
+        snap["voice"] = {"state": c.voice_state, **self.voice_flags()}
+        snap["caption"] = c.caption
+        snap["started"] = bool(self.started.get(sid))
+        if sid in self.stats:
+            snap["frames"] = self.stats[sid].to_dict()
+        return snap
+
+    # ------------------------------------------------------------ output
     async def emit(self, sid: str, events: list[dict]):
-        if not events:
-            return
-        sess = self.session(sid)
+        """Send events to every client of the session. Viewers also get the snapshot (an empty
+        `events` list just refreshes it). `audio_b64` only goes to the `voice_output` side."""
         conversation.record_events(sid, events)
-        speech.context(sid, sess.snapshot())
-        for ev in events:
-            if ev.get("say"):
+        if events:
+            recorder.event(sid, events)
+        snap = self.snapshot(sid)
+        self.last_clients[sid] = snap["clients"]
+        try:
+            speech.context(sid, snap)
+        except Exception:
+            pass
+        out = self.get_settings(sid)["voice_output"]
+        strip = [{k: v for k, v in e.items() if k != "audio_b64"} for e in events]
+        dev_events = events if out == "glasses" else strip
+        view_events = events if out == "web" else strip
+        msg = {"events": view_events, "snapshot": snap}
+        audio_ws = self.audio_viewer.get(sid)
+        if audio_ws is not None and audio_ws in self.viewers.get(sid, ()) and view_events is events:
+            msg_noaudio = {"events": strip, "snapshot": snap}
+        else:
+            msg_noaudio = msg
+        lock = self.locks.setdefault(sid, asyncio.Lock())
+        async with lock:
+            # Concurrent, each bounded: a half-open socket (phone dropped off Wi-Fi) is closed
+            # and dropped after SEND_TIMEOUT instead of freezing viewers, speech and frames (SM-12).
+            jobs = [self._send_all(ws, dev_events, self.devices.get(sid))
+                    for ws in list(self.devices.get(sid, ())) if dev_events]
+            jobs += [self._send_all(ws, [msg if (msg_noaudio is msg or ws is audio_ws) else msg_noaudio],
+                                    self.viewers.get(sid))
+                     for ws in list(self.viewers.get(sid, ()))]
+            if jobs:
+                await asyncio.gather(*jobs)
+
+    SEND_TIMEOUT = 2.0
+
+    async def _send_all(self, ws, msgs: list[dict], group: set | None):
+        try:
+            for m in msgs:
+                await asyncio.wait_for(ws.send_json(m), self.SEND_TIMEOUT)
+        except Exception:
+            if group is not None:
+                group.discard(ws)
+            try:
+                await asyncio.wait_for(ws.close(), 0.5)
+            except Exception:
+                pass
+
+    def audio_viewer_ok(self, sid: str, ws) -> bool:
+        """Viewer audio (0x02 mic, speech acks) is taken only from the session's audio viewer
+        (newest tab that connected with ?audio=1); with none, from any viewer (SM-13)."""
+        a = self.audio_viewer.get(sid)
+        return a is None or a not in self.viewers.get(sid, ()) or a is ws
+
+    async def update_viewers(self, sid: str, events: list[dict] | None = None):
+        await self.emit(sid, events or [])
+
+    # ------------------------------------------------------------ input
+    async def audio(self, sid: str, pcm: bytes, side: str):
+        """Mic audio from `side` ("glasses" = device, "web" = viewer). Only the side selected by
+        the mic_source setting is listened to."""
+        if side == "glasses":
+            self.last_device_audio[sid] = time.monotonic()
+        st = self.get_settings(sid)
+        if st["mic"] == "off" or st["mic_source"] != side:
+            return
+        if self.stt_key:
+            stt = self.stt.get(sid)
+            if stt is None:
+                c = self.coach(sid)
+                stt = self.stt[sid] = ElevenSTT(self.stt_key, c.on_partial, c.on_final)
+            await stt.feed(pcm)
+        elif LEGACY_SPEECH:
+            await self.legacy_events(sid, await speech.on_audio(sid, pcm) or [])
+
+    async def legacy_events(self, sid: str, events: list[dict]):
+        """Events pushed by a legacy speech plug-in: replies with `say` are spoken by the coach."""
+        c = self.coach(sid)
+        rest = []
+        for ev in events or []:
+            if ev.get("say") and ev.get("type") in ("reply", "answer"):
+                from .coach import Line
+                c.enqueue(Line(ev["say"], kind="answer"))
+            elif ev.get("type") == "transcript":
+                rest.append({**ev, "final": True})
+            else:
+                rest.append(ev)
+        if rest:
+            await self.emit(sid, rest)
+
+    async def set_settings(self, sid: str, changes: dict) -> dict:
+        st = self.get_settings(sid)
+        changed = {k: v for k, v in changes.items() if k in SETTING_VALUES and v in SETTING_VALUES[k] and st[k] != v}
+        if not changed:
+            return st
+        st.update(changed)
+        await self.emit(sid, [{"type": "settings", "settings": dict(st)}])
+        if changed.get("mic") == "off":
+            await self._mute(sid)
+        if "level" in changed:
+            c = self.coach(sid)
+            c.session.level = st["level"]
+            await c.handle(c.session.replan("level"))
+        return st
+
+    async def _mute(self, sid: str):
+        """Mic switched off: drop the speech-to-text stream and anything half-heard."""
+        stt = self.stt.pop(sid, None)
+        if stt is not None and hasattr(stt, "close"):
+            try:
+                await stt.close()
+            except Exception:
+                log.exception("closing speech-to-text failed")
+        c = self.coach(sid)
+        if getattr(c, "hearing_since", None) is not None:
+            c.hearing_since = None
+            await c._voice()
+
+    async def set_started(self, sid: str, on: bool) -> bool:
+        """Start / stop is shared: pressing Start on the phone starts the web app and the other
+        way round. Idempotent, so clients may repeat it (no echo loops)."""
+        if bool(self.started.get(sid)) == on:
+            return False
+        self.started[sid] = on
+        await self.emit(sid, [{"type": "start" if on else "stop"}])
+        return True
+
+    async def ticker(self):
+        while True:
+            await asyncio.sleep(0.5)
+            for sid, c in list(self.coaches.items()):
                 try:
-                    audio = await speech.speak(sid, ev["say"])
-                except Exception:  # never let TTS break coaching
-                    log.exception("speech.speak failed")
-                    audio = None
-                if audio:
-                    ev["audio_b64"] = base64.b64encode(audio).decode()
-                    ev.setdefault("audio_format", getattr(speech, "audio_format", "mp3"))
-        for ws in list(self.devices.get(sid, ())):
-            try:
-                for ev in events:
-                    await ws.send_json(ev)
-            except Exception:
-                self.devices[sid].discard(ws)
-        await self.update_viewers(sid, events)
-
-    async def update_viewers(self, sid: str, events: list[dict]):
-        snap = self.session(sid).snapshot()
-        msg = {"events": [{k: v for k, v in e.items() if k != "audio_b64"} for e in events], "snapshot": snap}
-        with_audio = {"events": events, "snapshot": snap}
-        for ws in list(self.viewers.get(sid, ())):
-            try:
-                await ws.send_json(with_audio if ws in self.audio_viewers else msg)
-            except Exception:
-                self.viewers[sid].discard(ws)
+                    await c.tick()
+                    if self.clients(sid) != self.last_clients.get(sid):
+                        await self.emit(sid, [])
+                except Exception:
+                    log.exception("tick failed for %s", sid)
 
 
-hub = Hub()
+def _make_hub() -> Hub:
+    el, oa = env("ELEVENLABS_API_KEY"), env("OPENAI_API_KEY")
+    tts = ElevenTTS(el) if el else (PluginTTS(speech) if LEGACY_SPEECH else None)
+    llm = OpenAILLM(oa) if oa else None
+    log.info("Voice: STT %s, TTS %s, LLM %s", "elevenlabs" if el else ("plug-in" if LEGACY_SPEECH else "off"),
+             "elevenlabs" if el else ("plug-in" if LEGACY_SPEECH else "off"), llm.model if llm else "off")
+    return Hub(tts=tts, llm=llm, stt_key=el, vision_enabled=not isinstance(vision, NullVision))
+
+
+hub = _make_hub()
 if hasattr(speech, "attach"):
-    speech.attach(hub.emit)  # lets the speech plug-in push transcripts/replies
+    speech.attach(hub.legacy_events)  # lets the legacy speech plug-in push transcripts/replies
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    tasks = [asyncio.create_task(hub.ticker()), asyncio.create_task(frame_stats_logger())]
+    log.info("Frame pipeline: %s; vision on a dedicated thread, torch threads %s", FRAME_PIPELINE, _torch_threads())
+    try:
+        yield
+    finally:
+        for t in tasks:
+            t.cancel()
+
+
+app = FastAPI(title="CubeVision", lifespan=lifespan)
+# The Nuxt web app (frontend/, port 3000) calls the REST API from another origin.
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
 def _parse_faces(faces: list[dict]) -> list[FaceObservation]:
@@ -121,44 +347,415 @@ def _reset_vision():
         vision.reset()
 
 
-async def handle_frame(sid: str, jpeg: bytes):
-    """Latest-frame-wins: drop frames that arrive while vision is still busy."""
+# ------------------------------------------------------------------ camera frames
+# Frames from the phone go through one worker per session that always takes the *newest*
+# frame waiting (a frame that is superseded before vision is free is dropped, never processed
+# late). Vision runs on its own single thread so torch never blocks the event loop and never
+# queues behind other to_thread work. FrameStats keeps rates and per-stage timings
+# (GET /api/{session}/stats, snapshot["frames"], and a log line every few seconds).
+FRAME_META_TAG = b"CVM1"
+VISION_EXEC = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vision")
+FRAME_PIPELINE = (env("CUBEVISION_FRAME_PIPELINE") or "latest").lower()   # "legacy" = old drop-while-busy
+STATS_LOG_SECS = float(env("CUBEVISION_FRAME_LOG_SECS") or 5.0)
+
+
+def _torch_threads():
+    try:
+        import sys
+        torch = sys.modules.get("torch")
+        return torch.get_num_threads() if torch else None
+    except Exception:
+        return None
+
+
+def split_frame_meta(jpeg: bytes) -> dict:
+    """Metadata the relay app puts in a JPEG comment segment right after SOI:
+    FF D8 FF FE <len> "CVM1" + JSON. Decoders ignore comments, so the JPEG is used as is
+    and older servers / apps keep working."""
+    if len(jpeg) > 10 and jpeg[:4] == b"\xff\xd8\xff\xfe":
+        n = int.from_bytes(jpeg[4:6], "big")
+        body = jpeg[6:4 + n]
+        if body.startswith(FRAME_META_TAG):
+            try:
+                meta = json.loads(body[len(FRAME_META_TAG):])
+                return meta if isinstance(meta, dict) else {}
+            except ValueError:
+                return {}
+    return {}
+
+
+def _pct(values: list[float], q: float) -> float | None:
+    if not values:
+        return None
+    s = sorted(values)
+    return round(s[min(len(s) - 1, int(q * len(s)))], 1)
+
+
+class FrameStats:
+    """Rolling frame-path numbers for one session. Times in ms."""
+    WINDOW = 5.0          # seconds, for rates
+    KEEP = 40             # processed frames kept for the per-stage medians
+
+    def __init__(self):
+        self.events: dict[str, deque] = {k: deque() for k in ("recv", "proc", "superseded", "busy_drop")}
+        self.totals = {k: 0 for k in self.events}
+        self.recent: deque[dict] = deque(maxlen=self.KEEP)
+        self.last_meta: dict = {}
+        self.last_log = time.monotonic()
+        self.vision_busy_s = 0.0
+
+    def mark(self, kind: str, now: float | None = None):
+        self.events[kind].append(now if now is not None else time.monotonic())
+        self.totals[kind] += 1
+
+    def rate(self, kind: str, now: float) -> float:
+        q = self.events[kind]
+        while q and now - q[0] > self.WINDOW:
+            q.popleft()
+        return round(len(q) / self.WINDOW, 2)
+
+    def to_dict(self) -> dict:
+        now = time.monotonic()
+        rates = {k: self.rate(k, now) for k in self.events}
+        stages: dict[str, dict] = {}
+        keys = sorted({k for r in self.recent for k in r})
+        for k in keys:
+            vals = [r[k] for r in self.recent if r.get(k) is not None]
+            if vals:
+                stages[k] = {"p50": _pct(vals, 0.5), "p90": _pct(vals, 0.9)}
+        m = self.last_meta
+        return {
+            "pipeline": FRAME_PIPELINE,
+            "received_fps": rates["recv"], "processed_fps": rates["proc"],
+            "dropped_fps": round(rates["superseded"] + rates["busy_drop"], 2),
+            "received_total": self.totals["recv"], "processed_total": self.totals["proc"],
+            "dropped_total": self.totals["superseded"] + self.totals["busy_drop"],
+            # what the phone reports in the frame metadata (null for old relay apps)
+            "phone": {k: m.get(k) for k in ("app", "glasses_fps", "send_fps", "quality", "w", "h", "clock_synced")}
+                     if m else None,
+            "ms": stages,
+            "frames_kept": len(self.recent),
+        }
+
+    def log_line(self, sid: str) -> str:
+        d = self.to_dict()
+        ms = d["ms"]
+
+        def p(k):
+            v = ms.get(k, {}).get("p50")
+            return "-" if v is None else f"{v:.0f}"
+        ph = d["phone"] or {}
+        return (f"frames[{sid}] recv {d['received_fps']:.1f}/s processed {d['processed_fps']:.1f}/s "
+                f"dropped {d['dropped_fps']:.1f}/s (total {d['received_total']}/{d['processed_total']}/"
+                f"{d['dropped_total']}) | glasses {ph.get('glasses_fps', '-')} fps, phone send {ph.get('send_fps', '-')} fps "
+                f"| p50 ms: phone_encode {p('phone_encode')} uplink {p('uplink')} wait {p('wait')} "
+                f"vision {p('vision')} (det {p('det')} pose {p('pose')} colour {p('colour')} decode {p('decode')}) "
+                f"apply {p('apply')} server {p('server')} age_at_apply {p('age')} (p90 "
+                f"{ms.get('age', {}).get('p90', '-')})")
+
+
+class FramePipe:
+    """Per-session single-slot mailbox + worker."""
+
+    def __init__(self):
+        self.pending: tuple | None = None    # (jpeg, meta, t_recv_wall, t_recv_mono)
+        self.wake = asyncio.Event()
+        self.task: asyncio.Task | None = None
+
+
+def _vision_extra(last) -> dict:
+    """Per-frame detector facts for diagnostics (cube box, every stage-2 face before decoding)."""
+    if last is None:
+        return {}
+    try:
+        def face(f):
+            return {"letter": f.letter, "k_abs": f.k_abs, "score": round(float(f.score), 3),
+                    "sharpness": None if f.sharpness is None else round(float(f.sharpness), 2),
+                    "center_inferred": f.center_inferred, "grid": f.grid}
+        box = getattr(last, "box", None)
+        ro = getattr(vision, "ro", None)
+        return {"red_orange_split": None if ro is None or ro.split is None else
+                {"split": round(ro.split, 1), "centres": [round(c, 1) for c in ro.centres], "samples": len(ro.angles)},
+                "box": None if box is None else [round(float(v), 1) for v in box],
+                "box_conf": round(float(getattr(last, "box_conf", 0.0)), 3),
+                "decoded": [face(f) for f in getattr(last, "faces", [])],
+                "raw": [face(f) for f in getattr(last, "raw", [])]}
+    except Exception as e:
+        return {"error": repr(e)}
+
+
+FRAME_EDGE = 0.02        # a cube box this close to a frame edge (share of the frame size) is cut off
+
+
+def _framing(last, image) -> str | None:
+    """Which frame edge the cube is cut off at: "bottom" | "top" | "left" | "right", "" when it
+    is fully in view, None when no cube was found in this frame (coach.note_framing)."""
+    try:
+        box = getattr(last, "box", None)
+        if box is None or image is None:
+            return None
+        h, w = image.shape[:2]
+        x0, y0, x1, y1 = (float(v) for v in box)
+        over = {"bottom": y1 - (1 - FRAME_EDGE) * h, "top": FRAME_EDGE * h - y0,
+                "left": FRAME_EDGE * w - x0, "right": x1 - (1 - FRAME_EDGE) * w}
+        edge = max(over, key=lambda k: over[k] / (h if k in ("bottom", "top") else w))
+        return edge if over[edge] >= 0 else ""
+    except Exception:
+        return None
+
+
+def _run_vision(jpeg: bytes) -> tuple[list[dict], dict, float, dict]:
+    """On the vision thread: detect + the plug-in's own stage timings (seconds)."""
+    t0 = time.perf_counter()
+    faces = vision.detect(jpeg)
+    dt = time.perf_counter() - t0
+    last = getattr(vision, "last", None)
+    timings = dict(getattr(last, "timings", None) or {})
+    extra = _vision_extra(last) if recorder.enabled else {}
+    extra["framing"] = _framing(last, getattr(vision, "last_image", None))
+    if timings.get("screen_rejected"):
+        extra["screen_rejected"] = True          # only a cube on a monitor was in view
+    return faces or [], timings, dt, extra
+
+
+async def _vision_stage(sid: str, jpeg: bytes, t_mono: float):
+    """Vision on its own thread. Returns (faces, partial timing record) or None on failure."""
+    st = hub.frame_stats(sid)
+    t_start = time.monotonic()
+    try:
+        faces, tim, dt, extra = await asyncio.get_running_loop().run_in_executor(VISION_EXEC, _run_vision, jpeg)
+    except Exception:
+        log.exception("vision failed")
+        return None
+    st.vision_busy_s += dt
+    rec = {"wait": (t_start - t_mono) * 1e3, "vision": dt * 1e3,
+           "det": tim["stage1"] * 1e3 if "stage1" in tim else None,
+           "pose": tim["stage2"] * 1e3 if "stage2" in tim else None,
+           "colour": tim["colour"] * 1e3 if "colour" in tim else None,
+           "decode": tim["decode"] * 1e3 if "decode" in tim else None}
+    return faces, rec, (jpeg, extra)
+
+
+async def _apply_stage(sid: str, faces: list[dict], rec: dict, meta: dict, t_wall: float, t_mono: float,
+                       diag: tuple | None = None) -> list[dict]:
+    """Tracker + coach on the event loop; completes the frame's timing record."""
+    st = hub.frame_stats(sid)
+    t_vis = time.monotonic()
+    sess = hub.coach(sid).session
+    was_scanning = sess.phase == "scanning"
+    if diag is not None and "framing" in diag[1]:
+        hub.coach(sid).note_framing(diag[1]["framing"])
+    try:
+        events = await hub.coach(sid).frame(_parse_faces(faces))
+    except Exception:
+        log.exception("frame processing failed")
+        events = []
+    t_done = time.monotonic()
+    st.mark("proc", t_done)
+    rec["apply"] = (t_done - t_vis) * 1e3
+    rec["server"] = (t_done - t_mono) * 1e3
+    cap = meta.get("t")
+    if isinstance(cap, (int, float)) and cap > 0:
+        # the phone stamps when the SDK handed it the frame, on the server's clock when synced
+        enc = float(meta.get("enc") or 0)
+        rec["phone_encode"] = enc
+        rec["uplink"] = max(0.0, t_wall * 1e3 - cap - enc)
+        rec["age"] = t_wall * 1e3 - cap + (t_done - t_mono) * 1e3
+    st.recent.append(rec)
+    if diag is not None and recorder.enabled:
+        recorder.frame(sid, diag[0], was_scanning=was_scanning, sess=sess, faces=faces, vision=diag[1],
+                       timings=rec, meta=meta, events=events or [], stats=st.to_dict(),
+                       settings=dict(hub.get_settings(sid)))
+    return events
+
+
+async def _process(sid: str, jpeg: bytes, meta: dict, t_wall: float, t_mono: float) -> list[dict]:
+    """Vision then the coach, timed into hub.frame_stats(sid)."""
+    v = await _vision_stage(sid, jpeg, t_mono)
+    if v is None:
+        return []
+    return await _apply_stage(sid, v[0], v[1], meta, t_wall, t_mono, v[2])
+
+
+async def _frame_worker(sid: str, pipe: FramePipe):
+    """Newest frame -> vision; its result is applied while vision already runs on the next
+    frame (at most one apply in flight, results applied in order)."""
+    applying: asyncio.Task | None = None
+    try:
+        while True:
+            await pipe.wake.wait()
+            pipe.wake.clear()
+            item, pipe.pending = pipe.pending, None
+            if item is None:
+                continue
+            jpeg, meta, t_wall, t_mono = item
+            v = await _vision_stage(sid, jpeg, t_mono)
+            if applying is not None:
+                await asyncio.gather(applying, return_exceptions=True)
+                applying = None
+            if v is not None:
+                applying = asyncio.create_task(_apply_stage(sid, v[0], v[1], meta, t_wall, t_mono, v[2]))
+    finally:
+        if applying is not None:
+            applying.cancel()
+
+
+def submit_frame(sid: str, data: bytes):
+    """A camera frame from the device socket. Never blocks the receive loop."""
+    t_wall, t_mono = time.time(), time.monotonic()
+    hub.last_frame[sid] = t_mono
+    st = hub.frame_stats(sid)
+    st.mark("recv", t_mono)
+    meta = split_frame_meta(data)
+    if meta:
+        st.last_meta = meta
+    if FRAME_PIPELINE == "legacy":
+        asyncio.create_task(_legacy_frame(sid, data, meta, t_wall, t_mono))
+        return
+    pipe = hub.pipes.get(sid)
+    if pipe is None or pipe.task is None or pipe.task.done():
+        pipe = hub.pipes[sid] = FramePipe()
+        pipe.task = asyncio.create_task(_frame_worker(sid, pipe))
+    if pipe.pending is not None:
+        st.mark("superseded", t_mono)      # a newer frame replaces one vision never got to
+    pipe.pending = (data, meta, t_wall, t_mono)
+    pipe.wake.set()
+
+
+async def _legacy_frame(sid: str, jpeg: bytes, meta: dict, t_wall: float, t_mono: float):
+    """The original behaviour (drop frames that arrive while vision is busy), kept as a switch."""
     if hub.busy.get(sid):
+        hub.frame_stats(sid).mark("busy_drop")
         return
     hub.busy[sid] = True
     try:
-        faces = await asyncio.to_thread(vision.detect, jpeg)
-        events = hub.session(sid).on_frame(_parse_faces(faces or []))
-        await hub.emit(sid, events)
-    except Exception:
-        log.exception("frame processing failed")
+        await _process(sid, jpeg, meta, t_wall, t_mono)
     finally:
         hub.busy[sid] = False
 
 
-async def handle_command(sid: str, msg: dict) -> list[dict]:
-    sess = hub.session(sid)
+async def handle_frame(sid: str, jpeg: bytes) -> list[dict]:
+    """Process one frame now and return its events (REST /frame and tests)."""
+    t_wall, t_mono = time.time(), time.monotonic()
+    hub.last_frame[sid] = t_mono
+    hub.frame_stats(sid).mark("recv", t_mono)
+    return await _process(sid, jpeg, split_frame_meta(jpeg), t_wall, t_mono)
+
+
+async def frame_stats_logger():
+    while True:
+        await asyncio.sleep(STATS_LOG_SECS)
+        now = time.monotonic()
+        for sid, st in list(hub.stats.items()):
+            if now - hub.last_frame.get(sid, -1e9) < STATS_LOG_SECS + 1:
+                busy = st.vision_busy_s / STATS_LOG_SECS
+                st.vision_busy_s = 0.0
+                log.info("%s | vision thread busy %.0f%%", st.log_line(sid), busy * 100)
+
+
+async def handle_command(sid: str, msg: dict, ws: WebSocket | None = None) -> list[dict]:
+    """A JSON message from a client. Events are sent by the hub; they're also returned."""
+    c = hub.coach(sid)
+    sess = c.session
     t = msg.get("type")
     if t == "hello":
-        return [{"type": "welcome", "say": "Connected. Show me your cube, one side at a time.",
-                 "snapshot": sess.snapshot()}]
+        if ws is not None:
+            # caps: this server reads frame metadata (JPEG comment) and answers clock pings
+            await ws.send_json({"type": "welcome", "snapshot": hub.snapshot(sid), "caps": ["frame_meta", "clock"]})
+            await ws.send_json({"type": "settings", "settings": dict(hub.get_settings(sid))})
+            if hub.started.get(sid) and ws in hub.devices.get(sid, ()):
+                await ws.send_json({"type": "start"})      # the web app already started: join in
+        await hub.emit(sid, [])
+        if sess.phase == "scanning" and not sess.scan.seen():
+            c.intro()
+        elif ws is not None and ws in hub.devices.get(sid, ()):
+            c.resay_current()       # device reconnected mid-solve: the line in flight was lost
+        return []
+    if t == "clock":        # relay clock sync: echo with our wall clock (ms); only to the asker
+        if ws is not None:
+            await ws.send_json({"type": "clock", "t": msg.get("t"), "server": time.time() * 1e3})
+        return []
+    if t in ("start", "stop"):
+        await hub.set_started(sid, t == "start")
+        return []
+    if t == "settings":
+        await hub.set_settings(sid, {k: v for k, v in msg.items() if k != "type"})
+        return []
+    if t in ("speech_started", "speech_ended"):
+        await c.ack(t, msg.get("id"))
+        return []
+    if t == "command":
+        if msg.get("action") == "reset":
+            _reset_vision()
+        return await c.command(str(msg.get("action", "")))
+    if t == "say":
+        await c.user_said(str(msg.get("text", "")), typed=True)
+        return []
+    if t == "mic":
+        hub.mic_on[sid] = bool(msg.get("on"))
+        await hub.emit(sid, [])
+        return []
     if t == "reset":
         _reset_vision()
-        return sess.reset()
+        return await c.command("reset")
     if t == "config":
-        if msg.get("level") in ("full", "2look"):
-            sess.level = msg["level"]
         if msg.get("cross_color"):
             sess.cross_color = msg["cross_color"].upper()
-        return [{"type": "config", "level": sess.level, "cross_color": sess.cross_color}]
+        if msg.get("level") in ("full", "2look"):
+            await hub.set_settings(sid, {"level": msg["level"]})
+        return []
     if t == "observations":
-        return sess.on_frame(_parse_faces(msg.get("faces", [])))
+        return await c.frame(_parse_faces(msg.get("faces", [])))
     if t == "load_state":
-        return sess.load_state(msg["state"].upper())
+        return await c.handle(sess.load_state(msg["state"].upper()))
     if t == "clear_conversation":
         conversation.clear(sid)
-        return [{"type": "conversation_cleared"}]
-    return [{"type": "warning", "message": f"unknown message type {t!r}"}]
+        ev = [{"type": "conversation_cleared"}]
+        await hub.emit(sid, ev)
+        return ev
+    if t == "listen":       # legacy speech plug-in VAD control
+        if hasattr(speech, "control"):
+            await speech.control(sid, {"type": msg.get("action")})
+        return []
+    ev = [{"type": "warning", "message": f"unknown message type {t!r}"}]
+    await hub.emit(sid, ev)
+    return ev
+
+
+async def _client_loop(ws: WebSocket, session: str, side: str):
+    while True:
+        msg = await ws.receive()
+        if msg.get("type") == "websocket.disconnect":
+            break
+        if msg.get("bytes"):
+            data: bytes = msg["bytes"]
+            kind, payload = data[0], data[1:]
+            if kind == FRAME and side == "glasses":
+                submit_frame(session, payload)
+            elif kind == AUDIO and (side == "glasses" or hub.audio_viewer_ok(session, ws)):
+                await hub.audio(session, payload, side)
+        elif msg.get("text"):
+            try:
+                cmd = json.loads(msg["text"])
+            except json.JSONDecodeError:
+                continue
+            if cmd.get("type") in ("speech_started", "speech_ended"):
+                # playback acks count only from the side that plays the coach (SM-13)
+                out = hub.get_settings(session)["voice_output"]
+                if (side == "glasses") != (out == "glasses"):
+                    continue
+                if side == "web" and not hub.audio_viewer_ok(session, ws):
+                    continue
+            if side == "glasses" and cmd.get("type") == "hello":
+                # a phone reconnecting: older sockets of this session are stale (half-open)
+                for old in list(hub.devices.get(session, ())):
+                    if old is not ws:
+                        hub.devices[session].discard(old)
+                        try:
+                            await asyncio.wait_for(old.close(), 0.5)
+                        except Exception:
+                            pass
+            await handle_command(session, cmd, ws)
 
 
 @app.websocket("/ws/device")
@@ -167,58 +764,40 @@ async def ws_device(ws: WebSocket, session: str = "default"):
     hub.devices.setdefault(session, set()).add(ws)
     log.info("device connected to session %s", session)
     try:
-        while True:
-            msg = await ws.receive()
-            if msg.get("type") == "websocket.disconnect":
-                break
-            if msg.get("bytes"):
-                data: bytes = msg["bytes"]
-                kind, payload = data[0], data[1:]
-                if kind == FRAME:
-                    asyncio.create_task(handle_frame(session, payload))
-                elif kind == AUDIO:
-                    await hub.emit(session, await speech.on_audio(session, payload) or [])
-            elif msg.get("text"):
-                await hub.emit(session, await handle_command(session, json.loads(msg["text"])))
-    except WebSocketDisconnect:
+        await hub.emit(session, [])
+        await _client_loop(ws, session, "glasses")
+    except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
         hub.devices.get(session, set()).discard(ws)
+        if not hub.devices.get(session):      # SM-9: a newer device socket may still stream
+            hub.mic_on[session] = False
         log.info("device left session %s", session)
+        await hub.emit(session, [])
 
 
 @app.websocket("/ws/viewer")
-async def ws_viewer(ws: WebSocket, session: str = "default", audio: bool = False):
-    """Dashboard / web app. With ?audio=1 the viewer also gets `audio_b64` to play, and
-    may stream its own mic up as binary 0x02 + PCM16 mono 16 kHz (same as the phone).
-    Text {"type": "listen", "action": "pause"|"resume"|"reset"} controls the VAD stream."""
+async def ws_viewer(ws: WebSocket, session: str = "default"):
+    """The web app. May stream its own mic up as binary 0x02 + PCM16 mono 16 kHz."""
     await ws.accept()
     hub.viewers.setdefault(session, set()).add(ws)
-    if audio:
-        hub.audio_viewers.add(ws)
-    await ws.send_json({"events": [], "snapshot": hub.session(session).snapshot(),
+    if ws.query_params.get("audio") == "1":
+        hub.audio_viewer[session] = ws        # newest audio tab plays the coach and feeds the mic
+    await ws.send_json({"events": [], "snapshot": hub.snapshot(session),
                         "conversation": conversation.history(session)})
     try:
-        while True:
-            msg = await ws.receive()
-            if msg.get("type") == "websocket.disconnect":
-                break
-            if msg.get("bytes"):
-                data: bytes = msg["bytes"]
-                if data[0] == AUDIO:
-                    await hub.emit(session, await speech.on_audio(session, data[1:]) or [])
-            elif msg.get("text"):
-                cmd = json.loads(msg["text"])
-                if cmd.get("type") == "listen":
-                    if hasattr(speech, "control"):
-                        await speech.control(session, {"type": cmd.get("action")})
-                    continue
-                await hub.emit(session, await handle_command(session, cmd))
+        await hub.emit(session, [])    # everyone sees the new viewer count
+        await _client_loop(ws, session, "web")
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
         hub.viewers.get(session, set()).discard(ws)
-        hub.audio_viewers.discard(ws)
+        if hub.audio_viewer.get(session) is ws:
+            hub.audio_viewer.pop(session, None)
+        try:
+            await hub.emit(session, [])
+        except Exception:
+            pass
 
 
 # ------------------------------------------------------------------ REST (testing)
@@ -232,42 +811,94 @@ class StateIn(BaseModel):
     cross_color: str = "W"
 
 
+class TextIn(BaseModel):
+    text: str
+
+
+class CommandIn(BaseModel):
+    action: str
+
+
 @app.post("/api/{session}/observations")
 async def post_observations(session: str, body: Faces):
     events = await handle_command(session, {"type": "observations", "faces": body.faces})
-    await hub.emit(session, events)
-    return {"events": events, "snapshot": hub.session(session).snapshot()}
+    return {"events": events, "snapshot": hub.snapshot(session)}
 
 
 @app.post("/api/{session}/frame")
 async def post_frame(session: str, request: Request):
     """POST a raw JPEG (Content-Type: image/jpeg) to run it through vision."""
     await handle_frame(session, await request.body())
-    return hub.session(session).snapshot()
+    return hub.snapshot(session)
 
 
 @app.post("/api/{session}/reset")
 async def post_reset(session: str):
-    _reset_vision()
-    await hub.emit(session, hub.session(session).reset())
-    return hub.session(session).snapshot()
+    await handle_command(session, {"type": "reset"})
+    return hub.snapshot(session)
 
 
 @app.post("/api/{session}/load_state")
 async def post_state(session: str, body: StateIn):
     events = await handle_command(session, {"type": "load_state", "state": body.state})
-    await hub.emit(session, events)
     return {"events": events}
+
+
+@app.post("/api/{session}/say")
+async def post_say(session: str, body: TextIn):
+    """A typed user utterance (same as saying it)."""
+    await hub.coach(session).user_said(body.text, typed=True)
+    return hub.snapshot(session)
+
+
+@app.post("/api/{session}/command")
+async def post_command(session: str, body: CommandIn):
+    events = await handle_command(session, {"type": "command", "action": body.action})
+    return {"events": events, "snapshot": hub.snapshot(session)}
+
+
+@app.post("/api/{session}/settings")
+async def post_settings(session: str, body: dict):
+    await hub.set_settings(session, body)
+    return hub.snapshot(session)
+
+
+_DEBUG_JPEG: dict = {"key": None, "jpg": None}
 
 
 @app.get("/api/vision/debug.jpg")
 async def vision_debug():
-    """Last frame the vision plug-in processed, with its detections drawn on it."""
+    """Last frame the vision plug-in processed, with its detections drawn on it.
+    Rendered off the event loop (the plug-in's lock is held for a whole inference) and only
+    once per processed frame, however often the page polls."""
     fn = getattr(vision, "debug_jpeg", None)
-    jpg = fn() if fn else None
+    key = (id(getattr(vision, "last", None)), sum(st.totals["proc"] for st in hub.stats.values()))
+    if fn is None:
+        jpg = None
+    elif _DEBUG_JPEG["key"] == key and _DEBUG_JPEG["jpg"]:
+        jpg = _DEBUG_JPEG["jpg"]
+    else:
+        jpg = await asyncio.to_thread(fn)
+        _DEBUG_JPEG.update(key=key, jpg=jpg)
     if not jpg:
         return Response(status_code=204)
     return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/diag")
+async def get_diag(n: int = 10):
+    """Newest scan-diagnostics runs (see cubevision/diag.py and scripts/scan_diag.py)."""
+    return {"mode": recorder.mode, "dir": str(recorder.root), "runs": recorder.latest(n)}
+
+
+@app.get("/api/{session}/stats")
+async def get_stats(session: str):
+    """Camera frame path: rates, drops and per-stage timings (ms, p50/p90 over recent frames).
+    Stages: phone_encode, uplink (phone send -> server receive, incl. socket queue), wait
+    (received -> vision starts), vision (det/pose/colour/decode), apply (tracker + coach),
+    server (received -> applied), age (phone got the frame from the SDK -> result applied)."""
+    st = hub.stats.get(session)
+    return {**(st.to_dict() if st else FrameStats().to_dict()), "camera": hub.clients(session)["camera"]}
 
 
 @app.get("/api/{session}/conversation")
@@ -277,13 +908,13 @@ async def get_conversation(session: str):
 
 @app.delete("/api/{session}/conversation")
 async def delete_conversation(session: str):
-    await hub.emit(session, await handle_command(session, {"type": "clear_conversation"}))
+    await handle_command(session, {"type": "clear_conversation"})
     return {"ok": True}
 
 
 @app.get("/api/{session}")
 async def get_session(session: str):
-    return hub.session(session).snapshot()
+    return hub.snapshot(session)
 
 
 @app.post("/api/validate")
@@ -298,12 +929,12 @@ async def api_solve(body: StateIn):
 
 # ------------------------------------------------------------------ simulator
 # A fake "real cube" per session so the full loop can be exercised from the
-# dashboard without glasses or a vision model.
+# web app without glasses or a vision model.
 SIM: dict[str, str] = {}
 
 
 class SimIn(BaseModel):
-    action: str                 # live_scan | scramble | next_move | wrong_move | show_all
+    action: str     # live_scan | scramble | next_move | wrong_move | show_all | drop | rescan
     moves: str | None = None
 
 
@@ -324,69 +955,103 @@ def _sim_views(sid: str, faces=None) -> list[dict]:
 LIVE_SCANS: dict[str, asyncio.Task] = {}
 
 
-async def _live_scan(session: str, scramble: str, delay: float):
-    """Feed the scan the way a vision model would: a few stickers per frame,
-    face by face, with a short pause between frames."""
-    sess = hub.session(session)
-    SIM[session] = "".join(DEFAULT_SCHEME[c] for c in apply(SOLVED, scramble))
-    await hub.emit(session, [{"type": "sim", "scramble": scramble}] + sess.reset())
+async def _live_scan(session: str, delay: float, scramble: str | None = None):
+    """Feed the scan the way a vision model would: a few stickers per frame, face by face,
+    with a short pause between frames. With a scramble: new cube and reset first; without:
+    re-read the current simulated cube (recovery after a drop)."""
+    c = hub.coach(session)
+    sess = c.session
+    if scramble is not None:
+        SIM[session] = "".join(DEFAULT_SCHEME[ch] for ch in apply(SOLVED, scramble))
+        await hub.emit(session, [{"type": "sim", "scramble": scramble}])
+        await c.handle(sess.reset())
+    elif sess.phase != "scanning":
+        await c.command("rescan")
     rng = random.Random()
-    for face in rng.sample(FACES, 6):
-        k = rng.randrange(4)  # the camera sees each face at some random rotation
-        view = observation_of(SIM[session], face, k, with_up=True)
-        cells = [(r, c) for r in range(3) for c in range(3) if (r, c) != (1, 1)]
-        rng.shuffle(cells)
-        seen = {(1, 1)}
-        for i in range(0, len(cells), 2):
-            seen.update(cells[i:i + 2])
-            grid = [[view["grid"][r][c] if (r, c) in seen else None for c in range(3)] for r in range(3)]
-            events = sess.on_frame(_parse_faces([{"grid": grid, "up": view["up"]}]))
-            if events:
-                await hub.emit(session, events)
-            else:
-                await hub.update_viewers(session, [])
-            if sess.phase != "scanning":
-                return
-            await asyncio.sleep(delay)
+    for _ in range(3):           # a few passes, in case a frame was missed
+        for face in rng.sample(FACES, 6):
+            k = rng.randrange(4)  # the camera sees each face at some random rotation
+            view = observation_of(SIM[session], face, k, with_up=True)
+            cells = [(r, c_) for r in range(3) for c_ in range(3) if (r, c_) != (1, 1)]
+            rng.shuffle(cells)
+            seen = {(1, 1)}
+            for i in range(0, len(cells), 2):
+                seen.update(cells[i:i + 2])
+                grid = [[view["grid"][r][c_] if (r, c_) in seen else None for c_ in range(3)] for r in range(3)]
+                events = await c.frame(_parse_faces([{"grid": grid, "up": view["up"]}]))
+                if not events:
+                    await hub.emit(session, [])
+                if sess.phase != "scanning":
+                    return
+                await asyncio.sleep(delay)
+
+
+def _start_live(session: str, scramble: str | None, delay: float = 0.3):
+    old = LIVE_SCANS.pop(session, None)
+    if old and not old.done():
+        old.cancel()
+    LIVE_SCANS[session] = asyncio.create_task(_live_scan(session, delay, scramble))
+
+
+async def _feed_until_event(session: str, frames: int, nfaces: int = 2) -> list[dict]:
+    c = hub.coach(session)
+    events: list[dict] = []
+    for _ in range(frames):
+        ev = await c.frame(_parse_faces(_sim_views(session, random.sample("URFDLB", nfaces))))
+        events += ev
+        if ev:
+            break
+    return events
 
 
 @app.post("/api/{session}/simulate")
 async def simulate(session: str, body: SimIn):
-    sess = hub.session(session)
+    c = hub.coach(session)
+    sess = c.session
     events: list[dict] = []
     if body.action == "live_scan":
-        old = LIVE_SCANS.pop(session, None)
-        if old and not old.done():
-            old.cancel()
         scr = body.moves or " ".join(random.choice(FACE_TURNS) for _ in range(20))
-        LIVE_SCANS[session] = asyncio.create_task(_live_scan(session, scr, delay=0.3))
-        return {"events": [{"type": "sim", "scramble": scr, "live": True}], "snapshot": sess.snapshot()}
+        _start_live(session, scr)
+        return {"events": [{"type": "sim", "scramble": scr, "live": True}], "snapshot": hub.snapshot(session)}
+    if body.action == "rescan" and session in SIM:
+        _start_live(session, None)
+        return {"events": [{"type": "sim", "rescan": True, "live": True}], "snapshot": hub.snapshot(session)}
     if body.action == "scramble":
         scr = body.moves or " ".join(random.choice(FACE_TURNS) for _ in range(20))
-        SIM[session] = "".join(DEFAULT_SCHEME[c] for c in apply(SOLVED, scr))
-        events += sess.reset()
+        SIM[session] = "".join(DEFAULT_SCHEME[ch] for ch in apply(SOLVED, scr))
+        events.append({"type": "sim", "scramble": scr})
+        await hub.emit(session, events[-1:])
+        events += await c.handle(sess.reset())
         for f in FACES:  # show the faces one at a time, like a person would
-            events += sess.on_frame(_parse_faces(_sim_views(session, [f])))
-        events.insert(0, {"type": "sim", "scramble": scr})
+            events += await c.frame(_parse_faces(_sim_views(session, [f])))
     elif body.action in ("next_move", "wrong_move") and session in SIM and sess.solution:
-        flat = [m for st in sess.solution.steps for m in st.moves]
-        if body.action == "next_move" and sess.pos < len(flat):
-            mv = flat[sess.pos]
+        nm = sess.next_move()
+        if body.action == "next_move" and nm:
+            mv = nm[0]
         else:
-            mv = random.choice(FACE_TURNS)
+            mv = random.choice([m for m in FACE_TURNS if not nm or m[0] != nm[0][0]])
         _sim_turn(session, mv)
         events.append({"type": "sim", "did": mv})
-        # the camera sees a couple of faces after each turn
-        for _ in range(8):
-            ev = sess.on_frame(_parse_faces(_sim_views(session, random.sample("URFDLB", 2))))
-            events += ev
-            if ev:
-                break
+        await hub.emit(session, events[-1:])
+        # the camera sees a couple of faces after each turn (a wrong turn needs a few frames)
+        events += await _feed_until_event(session, 8 if body.action == "next_move" else 16)
+    elif body.action == "drop" and session in SIM:
+        # the cube gets knocked about: a few random turns the tracker can't explain
+        did, last = [], ""
+        for _ in range(3):
+            mv = random.choice([m for m in FACE_TURNS if m[0] != last])
+            last = mv[0]
+            face = mv  # physical face of the simulated cube
+            SIM[session] = apply(SIM[session], face)
+            did.append(mv)
+        events.append({"type": "sim", "dropped": did})
+        await hub.emit(session, events[-1:])
+        if sess.phase == "solving":
+            events += await _feed_until_event(session, 24, 3)
     elif body.action == "show_all" and session in SIM:
         for f in FACES:
-            events += sess.on_frame(_parse_faces(_sim_views(session, [f])))
-    await hub.emit(session, events)
-    return {"events": events, "snapshot": sess.snapshot()}
+            events += await c.frame(_parse_faces(_sim_views(session, [f])))
+    return {"events": events, "snapshot": hub.snapshot(session)}
 
 
 @app.get("/")

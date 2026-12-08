@@ -136,11 +136,20 @@ final class GlassesController {
 
   // MARK: Streaming
 
+  private var resolution: StreamingResolution = .medium
+
+  /// Change how many frames per second go to the server, live.
+  func setSendFps(_ fps: Int) {
+    sendThrottle.interval = 1.0 / Double(min(max(fps, 1), 15))
+  }
+
+  /// `quality`: "medium" (504x896) or "high" (720x1280).
   @MainActor
-  func startStreaming(fps: Int) -> String {
+  func startStreaming(fps: Int, quality: String) -> String {
     // A tap on "Start" always begins from a clean slate, even if an old session is stuck.
     if session != nil { stopStreaming() }
-    sendThrottle.interval = 1.0 / Double(min(max(fps, 1), 15))
+    setSendFps(fps)
+    resolution = quality.lowercased() == "high" ? .high : .medium
 
     let wearables = Wearables.shared
     let newSession: DeviceSession
@@ -191,7 +200,7 @@ final class GlassesController {
   private func startCamera(on activeSession: DeviceSession) {
     // Medium (504x896) at 15 fps keeps Bluetooth compression low while still giving the
     // vision model enough pixels per sticker.
-    let config = StreamConfiguration(videoCodec: .raw, resolution: .medium, frameRate: 15)
+    let config = StreamConfiguration(videoCodec: .raw, resolution: resolution, frameRate: 15)
     let cam: Camera
     do {
       guard let added = try activeSession.addCamera(config: config) else {

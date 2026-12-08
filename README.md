@@ -19,14 +19,17 @@ Look at a Rubik's cube through Meta Ray-Ban glasses and get CFOP coaching in you
 | `backend/cubevision/pieces.py` | State validation: colour counts, impossible pieces, twisted corners, flipped edges, parity. Each error lists the stickers involved. |
 | `backend/cubevision/assemble.py` | Builds a full cube from per-face observations. Works out each face's rotation and averages sticker colours across frames. |
 | `backend/cubevision/solver/` | CFOP: optimal cross, F2L search (picks the easiest pair next), all 57 OLL and 21 PLL, and a 2-look beginner mode. |
-| `backend/cubevision/tracker.py` | Live session: scanning → solving → solved. Follows the user's turns from what the camera sees. If the user makes a wrong move, it re-plans. |
+| `backend/cubevision/tracker.py` | Live session: scanning → solving → solved, one move at a time. Follows the user's turns from what the camera sees. A wrong turn is walked back with undo moves; a dropped cube goes back to scanning and the solve continues. Pure logic, no I/O. |
+| `backend/cubevision/coach.py` | The coach: what to say and when. Speech queue paced by the client's playback acks, barge-in, echo rejection, voice commands, answers from the LLM, recovery prompts, post-solve breakdown. Every line that can come up more than once has several variants (never the same one twice in a row), and a second recovery within a minute gets a short form. |
+| `backend/cubevision/phrasing.py` | Beginner wording for every move and step. Never notation, and never a way to hold the cube: each side is named by its centre colour and turned clockwise, counter-clockwise or a half turn as seen looking straight at it ("Turn the side with the blue centre clockwise."). |
+| `backend/cubevision/eleven.py`, `llm.py` | ElevenLabs realtime speech-to-text + text-to-speech; OpenAI Responses API (`gpt-6-luna`). |
 | `backend/cubevision/plugins.py` | **Plug-in points for the vision model and speech-to-speech.** |
 | `backend/cubevision/vision/` | Vision model: dataset conversion, training, inference plug-in, evaluation. |
-| `backend/cubevision/server.py` | FastAPI app: device WebSocket, REST test API, simulator, dashboard at `/`. |
-| `backend/cubevision/agent.py` | The voice agent: a local LLM (llama.cpp, OpenAI-compatible) given the live cube state and the recent conversation. |
+| `backend/cubevision/server.py` | FastAPI app: device and viewer WebSockets ([PROTOCOL.md](PROTOCOL.md)), per-session settings, REST test API, simulator, legacy dashboard at `/`. |
+| `backend/cubevision/agent.py` | Legacy voice agent (fallback stack): a local LLM (llama.cpp, OpenAI-compatible) given the live cube state and the recent conversation. |
 | `backend/cubevision/conversation.py` | Conversation log per session (user transcripts and agent lines). Kept in memory and appended to `backend/data/conversations/<session>.jsonl`. |
-| `backend/cubevision/remote_speech.py` | Speech plug-in that connects the backend to the speech service. Streams mic audio for transcription, emits transcripts, and speaks replies. |
-| `speech/` | Separate speech service (Python 3.12): Parakeet-RNNT-1.1B for speech-to-text, Kokoro-82M for text-to-speech, Silero for voice activity detection. |
+| `backend/cubevision/remote_speech.py` | Legacy speech plug-in (fallback stack) that connects the backend to the speech service. Streams mic audio for transcription, emits transcripts, and speaks replies. |
+| `speech/` | Legacy local speech service (fallback) (Python 3.12): Parakeet-RNNT-1.1B for speech-to-text, Kokoro-82M for text-to-speech, Silero for voice activity detection. |
 | `frontend/` | Nuxt web app: agent avatar, hands-free mic, and a live transcript of the conversation. |
 | `mobile/` | Expo (React Native) relay app for Android and iPhone. The Meta Wearables Device Access Toolkit 1.0.1 is wrapped in a local Expo module, `mobile/modules/cube-glasses`: Kotlin for Android, Swift for iOS. |
 
@@ -35,11 +38,44 @@ Look at a Rubik's cube through Meta Ray-Ban glasses and get CFOP coaching in you
 ```bash
 cd backend
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m pytest -q                      # 152 tests
+.venv/bin/python -m pytest -q                      # ~200 tests, no network
 .venv/bin/uvicorn cubevision.server:app --host 0.0.0.0 --port 8000
+cd ../frontend && npm install && npm run dev       # the web app, http://localhost:3000
 ```
 
-Open http://localhost:8000. Click **Scramble & scan**, then **Do all moves**. This runs the whole loop with a simulated cube, so you don't need glasses or a vision model.
+The web app and the phone relay talk to the backend with the v2 wire protocol in [PROTOCOL.md](PROTOCOL.md). The simulator (`POST /api/<session>/simulate` with `live_scan`, `scramble`, `next_move`, `wrong_move`, `drop`, `rescan`, `show_all`) runs the whole loop with a virtual cube, so you don't need glasses or a vision model. The old dashboard at http://localhost:8000 still works for a quick look.
+
+## Voice coach (v2)
+
+The coach listens all the time (ElevenLabs realtime Scribe), speaks with ElevenLabs TTS, and answers questions with OpenAI `gpt-6-luna`. Put the keys in a `.env` file in the repo's parent directory (`../.env` from the repo root; the backend searches upward from `backend/`, and real environment variables win):
+
+```bash
+ELEVENLABS_API_KEY=...
+OPENAI_API_KEY=...
+```
+
+Without keys the server still runs, as a text-only coach (`snapshot.voice.stt/tts/llm` are false).
+
+| Variable | Default | |
+|---|---|---|
+| `CUBEVISION_VOICE_ID` | `cgSgspJ2msm6clMCkdW9` (Jessica, premade) | coach voice |
+| `CUBEVISION_TTS_MODEL` / `CUBEVISION_TTS_FORMAT` | `eleven_flash_v2_5` / `mp3_44100_128` | |
+| `CUBEVISION_STT_MODEL` | `scribe_v3_live` (falls back to `scribe_v2_realtime`) | |
+| `CUBEVISION_STT_VAD_SECS` | `0.5` | silence that ends an utterance |
+| `CUBEVISION_OPENAI_MODEL` / `CUBEVISION_LLM_EFFORT` | `gpt-6-luna` / `none` | |
+| `CUBEVISION_VISION` | built-in model if `backend/models` has weights (`models/cpu` without CUDA) | `none` turns vision off |
+| `CUBEVISION_NO_DOTENV=1` | | don't read `.env` (the tests set this) |
+
+Per-session settings are changed from the web page (see PROTOCOL.md): **voice output** `web` (default) or `glasses` — which side plays the coach; **mic source** `glasses` (default) or `web` — whose mic is listened to; **level** `2look` (default, beginner last layer) or `full`.
+
+You can interrupt the coach at any time: it stops, listens, and answers using the live session (current step, the moves you just did, what's next). Short commands skip the LLM: "next", "repeat", "go back", "start over". The coach ignores its own voice coming back through the glasses mic.
+
+Live check against real services (server on :8010):
+
+```bash
+.venv/bin/uvicorn cubevision.server:app --port 8010 &
+.venv/bin/python scripts/voice_smoke.py --url ws://127.0.0.1:8010   # transcript, answer audio, barge-in, latencies
+```
 
 From the command line:
 
@@ -49,9 +85,9 @@ From the command line:
 .venv/bin/python scripts/feed.py solve                                  # follow the coach to solved
 ```
 
-## Run speech-to-speech
+## Legacy local voice stack (fallback)
 
-Four processes: your llama.cpp server, the speech service, the backend and the web app. The speech service keeps NeMo and torch out of the main backend. Run **one** speech service at a time: each one holds about 6–10 GB of RAM while Parakeet runs on the CPU.
+The previous fully-local voice stack still works, for running without cloud keys. With `ELEVENLABS_API_KEY` set, ElevenLabs takes precedence; without it, a `CUBEVISION_SPEECH` plug-in provides the coach's text-to-speech (and its mic handling). Four processes: your llama.cpp server, the speech service, the backend and the web app. The speech service keeps NeMo and torch out of the main backend. Run **one** speech service at a time: each one holds about 6–10 GB of RAM while Parakeet runs on the CPU.
 
 ```bash
 # 1. Speech service: Parakeet STT + Kokoro TTS + Silero VAD on :8001
@@ -70,7 +106,7 @@ CUBEVISION_SPEECH=cubevision.remote_speech:RemoteSpeech \
 cd frontend && npm install && npm run dev      # http://localhost:3000
 ```
 
-Click **Start talking** and speak. Voice activity detection decides when you've finished an utterance. Your words appear in the transcript, then the agent answers with speech, using the live cube state as context. The mic is paused while the agent is talking so it doesn't transcribe its own voice.
+In the old web app you clicked **Start talking** and spoke. Voice activity detection decides when you've finished an utterance. Your words appear in the transcript, then the agent answers with speech, using the live cube state as context. The mic is paused while the agent is talking so it doesn't transcribe its own voice.
 
 - **LLM.** `CUBEVISION_LLM_URL` defaults to `http://127.0.0.1:8080/v1`; set it to `off` to have the agent repeat what you said. `CUBEVISION_LLM_MODEL` defaults to `unsloth/Qwen3.5-9B-GGUF:Q8_0`; set it to `auto` to use whichever model the server reports as loaded. Qwen's thinking mode is switched off for each request because it adds seconds to every reply; set `CUBEVISION_LLM_THINK=1` to keep it on.
 - **Conversation history.** Each session's history lives in the backend, so a page reload or a second viewer sees the same transcript, and it survives restarts. It's stored in `backend/data/conversations/` (or `$CUBEVISION_DATA/conversations/`). Read it with `GET /api/<session>/conversation`, and clear it with `DELETE` on the same path or the **Clear** button.
@@ -94,6 +130,7 @@ Write a class with a `detect(jpeg: bytes) -> list[dict]` method. It returns one 
 - The model **does not have to know the face's rotation.** The assembler tries every rotation and keeps the ones where every corner and edge is a real piece. On random scrambles this finds the right cube 99% of the time. Otherwise it reports "ambiguous" and asks to see two faces at once. It never silently picks a wrong cube.
 - `up` is optional. It's the centre colour of the neighbouring face that appears above this face in the image, when both are visible. When given, it settles the rotation.
 - `confidence` is optional. It weights the vote across frames, so a misread sticker in one frame gets outvoted.
+- `probs` is optional and better than `confidence`: for each sticker (image orientation, like `grid`) the probabilities of `W Y R O G B`, scaled by how visible the sticker is, or `null` if it can't be read. The scan averages these per sticker across frames and accepts the most likely *legal* cube only when it clearly beats every other legal cube and stays the same for a few frames (see `assemble.py`). The built-in model sends it.
 - `neighbors` is optional and generalises `up`: `{"top": "G", "right": "R", "bottom": null, "left": null}` gives the centre colour of the face across each image edge of the grid. Any one of them settles the rotation.
 - `center_inferred` and `quad` (image corners) are optional extras the built-in model emits. The backend ignores them.
 
@@ -105,7 +142,7 @@ Write a class with a `detect(jpeg: bytes) -> list[dict]` method. It returns one 
 cd backend
 .venv/bin/pip install -r requirements-vision.txt     # plus torch for your platform
 # weights: backend/models/{det,pose,colour}.pt (or set CUBEVISION_MODELS=<dir>)
-CUBEVISION_VISION=cubevision.vision.plugin:CubeVisionPlugin .venv/bin/uvicorn cubevision.server:app --port 8000
+.venv/bin/uvicorn cubevision.server:app --port 8000      # loads it by default when the weights exist
 .venv/bin/python scripts/replay_video.py clip.mp4 --out ../reports/replay --video-out   # offline replay
 ```
 
@@ -113,7 +150,7 @@ The dashboard shows the last processed frame with its detections. Training and e
 - A sticker-list form also works: `{"center":"W","stickers":[{"row":0,"col":0,"color":"W","conf":0.9}, …]}`.
 - The default colour scheme is Western: white opposite yellow, green opposite blue, red opposite orange. To change it, edit `DEFAULT_SCHEME` in `solver/cfop.py`.
 
-## Speech-to-speech contract (for the speech side)
+## Speech-to-speech contract (legacy plug-ins)
 
 Run the server with `CUBEVISION_SPEECH=pkg.module:Class`. Every method is optional:
 
@@ -121,19 +158,18 @@ Run the server with `CUBEVISION_SPEECH=pkg.module:Class`. Every method is option
 - `async on_audio(session_id, pcm16) -> list[events]`: receives mic audio from the glasses (16 kHz mono). Return events to send back, for example `{"type": "answer", "say": "..."}`.
 - `context(session_id, snapshot)`: gets the current cube state, step and move after every update, so the agent can answer questions like "why that move?".
 
-## Device protocol (`/ws/device?session=default`)
+## Device and viewer protocol
 
-- **Phone → server, binary:** `0x01` + JPEG for a camera frame, `0x02` + PCM16 for mic audio.
-- **Phone → server, JSON:** `hello`, `reset`, `config {level: full|2look, cross_color}`, `observations {faces}`, `load_state {state}`.
-- **Server → phone:** JSON events `welcome`, `scan_progress`, `scan_error`, `solution`, `step`, `progress`, `step_done`, `off_track`, `lost`, `solved`. Any event with `say` gets spoken. If it also has `audio_b64`, the phone plays that audio instead of using TTS.
+See [PROTOCOL.md](PROTOCOL.md) (v2): `/ws/device` for the phone relay (binary `0x01` + JPEG frames, `0x02` + PCM16 mic audio, JSON commands; each event as its own message) and `/ws/viewer` for the web app (`{"events", "snapshot"}`). Spoken lines arrive as `speech` events with MP3 audio for the side selected by `voice_output`; events no longer carry `say`.
 
 ## Phone relay app (Expo, Android + iPhone)
 
-The phone does no cube logic. A local Kotlin Expo module, `mobile/modules/cube-glasses`, handles:
+The phone does no cube logic. A local Kotlin/Swift Expo module, `mobile/modules/cube-glasses`, handles:
 - Talking to the glasses through Meta's SDK.
-- JPEG-encoding the camera frames and sending them to the web app over one WebSocket.
-- Playing the web app's replies on the glasses: `audio_b64` audio if sent, otherwise on-device text-to-speech of `say`.
-- Optionally sending the glasses mic up to the server.
+- JPEG-encoding the camera frames and sending them to the server over one WebSocket (`/ws/device`, protocol v2 in `PROTOCOL.md`).
+- Playing the coach's `speech` audio on the glasses when the web page's **voice output** is set to *glasses* (reporting `speech_started`/`speech_ended`, honouring `interrupt` and `stop_audio`).
+- Forwarding the glasses mic to the server whenever the web page's **mic source** is *glasses* (the default). The mic stays open while the coach speaks, so you can interrupt it.
+- On Android, a foreground service ("CubeVision is relaying" notification) keeps camera and mic going with the screen off.
 
 React Native only draws the screen.
 
@@ -141,11 +177,15 @@ React Native only draws the screen.
 
 **First run:**
 1. In the Meta AI app, open your glasses' settings and turn on **Developer Mode**. The APK uses app ID `0`, which only works in Developer Mode.
-2. Start the web app on your computer: `uvicorn cubevision.server:app --host 0.0.0.0 --port 8000`. The phone and computer need to be on the same Wi-Fi.
-3. In CubeVision, allow Bluetooth.
-4. Set the server URL to `ws://<computer-LAN-IP>:8000/ws/device?session=default` and tap **Connect**.
-5. Tap **Link glasses**. The Meta AI app opens; approve, and it returns to CubeVision.
-6. Tap **Start camera**. The first time, Meta AI asks for camera permission.
+2. Start the server on your computer: `uvicorn cubevision.server:app --host 0.0.0.0 --port 8000`. The phone and computer need to be on the same Wi-Fi.
+3. In CubeVision, type the computer's LAN IP (e.g. `192.168.1.10`; `host:port` or a full `ws://` URL also work) and tap **Connect**.
+4. **Allow permissions** (Bluetooth, microphone, notifications).
+5. **Link glasses**: the Meta AI app opens; approve, and it returns to CubeVision.
+6. **Start**: the first time, Meta AI asks for camera permission.
+
+**Advanced** (bottom of the screen): mock glasses, video quality (Medium 504x896 / High 720x1280) and frames sent per second (5/10/15, default 15 = every glasses frame; the server always works on the newest frame, so more frames means fresher ones, not a queue). It also shows the live frame rates: glasses → sent, and what the server processes.
+
+**Frame-rate stats:** `GET /api/<session>/stats` (also `snapshot.frames`, and a `frames[...]` line in the backend log every 5 s) gives frames received/processed/dropped per second and p50/p90 ms per stage: phone encode, uplink, wait, vision (det/pose/colour/decode), apply (tracker + coach), and `age` = from the phone getting the frame to its result being applied. Vision is CPU-bound (~0.2 s per frame with a cube in view on an idle i7-1360P); other CPU-heavy jobs on the same machine (training, evaluation, builds) slow it several-fold, so keep the machine quiet while demoing. `CUBEVISION_TORCH_THREADS` (default 6) and `CUBEVISION_FRAME_PIPELINE=legacy` (old drop-while-busy behaviour) are available as switches.
 
 **Mock glasses:** with no glasses connected, the phone's back camera can stand in for the glasses camera, using Meta's Mock Device Kit.
 
@@ -173,3 +213,17 @@ When the build finishes, EAS shows a QR code and link. Open it on the iPhone to 
 To use your own Meta app ID for release channels instead of Developer Mode, change the two `meta-data` values in `mobile/modules/cube-glasses/android/src/main/AndroidManifest.xml` (Android) and `ios.infoPlist.MWDAT` in `mobile/app.json` (iOS).
 
 Note: the DAT SDK is in developer preview. Store publishing isn't supported yet; to share the app beyond Developer Mode, use Meta's release channels.
+
+## Scan diagnostics
+
+While a session is scanning, the backend saves every frame it processes together with what vision saw in it and what the scan assembler believed at that moment, one directory per attempt under `backend/data/diagnostics/` (`frames/*.jpg`, `frames.jsonl`, `events.jsonl`, `summary.json`; details in `backend/cubevision/diag.py`). The oldest runs are deleted to stay under 3 GB.
+
+```bash
+cd backend
+.venv/bin/python scripts/scan_diag.py                                  # list runs
+.venv/bin/python scripts/scan_diag.py latest                           # per-second timeline of the newest run
+.venv/bin/python scripts/scan_diag.py latest --truth "U R2 F ..."      # + sticker accuracy against a known scramble
+.venv/bin/python scripts/scan_diag.py latest --replay                  # the saved frames through the current code
+```
+
+`GET /api/diag` lists the newest runs. Frames are also recorded while solving (runs marked `solve`, each frame with the tracker's plan position, pending undo moves and best alternative cubes); `scan_diag.py <run>` prints a per-second timeline for those too. `CUBEVISION_DIAG=off` turns recording off, `scan` records only while scanning; `CUBEVISION_DIAG_DIR` and `CUBEVISION_DIAG_MAX_MB` change where and how much. The backend log is kept in `backend/data/logs/`.

@@ -77,13 +77,17 @@ class ConversationStore:
             log.exception("could not delete conversation for %s", sid)
 
     def record_events(self, sid: str, events: list[dict]) -> None:
-        """Log every spoken line and user transcript, tagging each event with its
+        """Log every spoken line (`speech`) and final user transcript, tagging each event with its
         record as `utterance` so clients can append it (and de-duplicate by id)."""
         for ev in events:
-            if ev.get("type") == "transcript" and ev.get("text"):
-                ev["utterance"] = self.add(sid, ev.get("role", "user"), ev["text"], "transcript")
-            elif ev.get("say"):
-                ev["utterance"] = self.add(sid, "agent", ev["say"], ev.get("type", ""))
+            t = ev.get("type")
+            if t == "transcript" and ev.get("text"):
+                if ev.get("final") is not False:       # partial transcripts aren't logged
+                    ev["utterance"] = self.add(sid, ev.get("role", "user"), ev["text"], "transcript")
+            elif t == "speech" and ev.get("text"):
+                ev["utterance"] = self.add(sid, "agent", ev["text"], ev.get("kind", "coach"))
+            elif ev.get("say") and t != "move":       # legacy events (old speech plug-ins)
+                ev["utterance"] = self.add(sid, "agent", ev["say"], t or "")
 
 
 store = ConversationStore()

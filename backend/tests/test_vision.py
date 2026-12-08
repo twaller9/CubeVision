@@ -279,3 +279,20 @@ def test_plugin_through_server(plugin, monkeypatch):
     img = sorted(FIX.glob("*.jpg"))[0].read_bytes()
     r = c.post("/api/vtest/frame", content=img, headers={"Content-Type": "image/jpeg"})
     assert r.status_code == 200
+
+
+@needs_models
+def test_plugin_box_tracking_skips_detector_and_keeps_faces(plugin):
+    import cv2
+    img = cv2.imread(str(sorted(FIX.glob("*.jpg"))[0]))
+    plugin.reset()
+    full = plugin.infer_raw(img, track=False)
+    plugin.reset()
+    first = plugin.process(img)                       # detector runs, box remembered
+    second = plugin.process(img)                      # same frame: crop from the tracked faces
+    assert first.timings["stage1"] > 0 and second.timings["stage1"] == 0
+    assert len(second.faces) == len(first.faces) >= 1
+    assert {f.letter for f in second.faces} == {f.letter for f in first.faces}
+    assert len(full.faces) >= len(first.raw)
+    plugin.reset()
+    assert plugin._track is None

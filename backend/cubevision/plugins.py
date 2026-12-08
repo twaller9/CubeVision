@@ -64,8 +64,45 @@ def _load(env: str, default):
     return obj
 
 
+def _default_vision():
+    """No CUBEVISION_VISION: use the built-in model if its weights are present.
+
+    Prefers models/cpu/ when torch has no CUDA (CUBEVISION_MODELS overrides the directory).
+    Any failure falls back to NullVision with a warning, so the server always starts."""
+    from pathlib import Path
+
+    base = Path(__file__).resolve().parent.parent / "models"
+    env_dir = os.environ.get("CUBEVISION_MODELS")
+    cpu = base / "cpu"
+    if not env_dir and not list(base.glob("*.pt")) and not list(cpu.glob("*.pt")):
+        return NullVision()
+    try:
+        import torch
+
+        model_dir = None
+        if not env_dir and not torch.cuda.is_available() and list(cpu.glob("*.pt")):
+            model_dir = cpu
+        from .vision.plugin import CubeVisionPlugin
+
+        obj = CubeVisionPlugin(model_dir=model_dir)
+        log.info("Loaded built-in vision model (%s)", model_dir or env_dir or base)
+        return obj
+    except Exception as e:  # missing deps, bad weights...
+        log.warning("Built-in vision model not loaded (%s: %s); running without vision", type(e).__name__, e)
+        return NullVision()
+
+
 def load_vision():
-    return _load("CUBEVISION_VISION", NullVision)
+    spec = os.environ.get("CUBEVISION_VISION", "")
+    if spec.lower() in ("none", "off", "null", "0"):
+        return NullVision()
+    if not spec:
+        return _default_vision()
+    try:
+        return _load("CUBEVISION_VISION", NullVision)
+    except Exception as e:
+        log.warning("Vision plug-in %s failed to load (%s); running without vision", spec, e)
+        return NullVision()
 
 
 def load_speech():
