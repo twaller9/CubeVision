@@ -8,7 +8,7 @@ import type { SegOption } from './SegChoice.vue'
 const open = defineModel<boolean>('open', { required: true })
 const { snapshot, send, simulate, mock, onBatch, authRequired, tokenStored, forgetToken } = useSession()
 const autoSolve = useState('auto-solve', () => false)
-const showCamera = useState('show-camera', () => false)
+const showCamera = useState('show-camera', () => true)
 const showHistory = useState('show-history', () => false)
 
 const settings = computed<Settings>(() => {

@@ -9,7 +9,7 @@ const voice = useVoice()
 const { unlocked, micLive } = voice
 
 const autoSolve = useState('auto-solve', () => false)
-const showCamera = useState('show-camera', () => false)
+const showCamera = useState('show-camera', () => true)
 const showHistory = useState('show-history', () => false)
 const settingsOpen = ref(false)
 const statusOpen = ref(false)
