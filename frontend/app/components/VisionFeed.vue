@@ -1,25 +1,21 @@
 <script setup lang="ts">
 // "Live vision" panel, right of the cube. Top: each frame the vision model analyses, with its
 // detections drawn on (GET /api/vision/debug.jpg, 204 = no frame yet; polled only while open,
-// fetched so the access token goes in the Authorization header). Below it, what the vision side
-// is doing, paced so it can be read even though frames arrive ~5x a second:
-//   - numbers (stickers in view, frames/s): refreshed once a second
+// fetched so the access token goes in the Authorization header), shown whole at its own shape
+// (the glasses send portrait frames). Below it, the vision side's "thoughts", paced so they can
+// be read even though frames arrive ~5x a second:
 //   - "what I see" and "least sure" sentences: held until they've had time to be read
-//   - the scan-certainty grid: live (it's a picture)
 //   - moments: newest on top, 3 kept, each fading after ~8 s
-// Data: snapshot.vision (backend/cubevision/vision_view.py) and snapshot.frames.
+// Data: snapshot.vision.last (backend/cubevision/vision_view.py).
 import type { Snapshot } from '~/utils/protocol'
 
 const open = defineModel<boolean>('open', { default: false })
 const { apiFetch, mock, snapshot, onBatch } = useSession()
 
 const NAMES: Record<string, string> = { W: 'white', Y: 'yellow', R: 'red', O: 'orange', G: 'green', B: 'blue' }
-const SWATCH: Record<string, string> = { W: '#f2f1ea', Y: '#ffd21f', R: '#d8232a', O: '#ff7417', G: '#14b350', B: '#1565d8' }
-const SIDE_ORDER = ['W', 'Y', 'G', 'B', 'R', 'O']
 const name = (c?: string | null) => (c && NAMES[c]) || 'unknown'
 
 const cameraLive = computed(() => !!snapshot.value?.clients?.camera)
-const phase = computed(() => snapshot.value?.phase)
 
 // ---------------------------------------------------------------- frame image
 const src = ref<string | null>(null)
@@ -41,19 +37,6 @@ async function pollFrame() {
 }
 watch(open, (v) => { if (v) { clearTimeout(frameTimer); pollFrame() } })
 onMounted(() => { if (open.value) pollFrame() })
-
-// ---------------------------------------------------------------- numbers, once a second
-const numbers = ref('')
-function refreshNumbers() {
-  const s = snapshot.value
-  const last = s?.vision?.last
-  const fps = s?.frames?.processed_fps
-  const parts: string[] = []
-  if (last) parts.push(`${last.stickers} sticker${last.stickers === 1 ? '' : 's'} in view`)
-  if (cameraLive.value && fps !== undefined) parts.push(`${Math.round(fps)} frames/s analysed`)
-  numbers.value = parts.join(' · ')
-}
-const numbersTimer = setInterval(refreshNumbers, 1000)
 
 // ---------------------------------------------------------------- sentences, paced for reading
 const seeing = heldText()
@@ -84,13 +67,6 @@ function onFrame(s: Snapshot) {
     unsure.set(`Least sure: a sticker on the ${name(worst.side)} side. ${pct(worst.p)} ${name(worst.colour)}, ${pct(worst.alt_p)} ${name(worst.alt)}.`)
   } else unsure.set(`Least sure: a ${name(worst.colour)} sticker on the ${name(worst.side)} side (${pct(worst.p)} sure).`)
 }
-
-// ---------------------------------------------------------------- certainty grid (scanning)
-const certainty = computed(() => {
-  const c = snapshot.value?.vision?.certainty
-  if (!c || phase.value !== 'scanning') return null
-  return SIDE_ORDER.map(col => ({ col, ...(c[col] ?? { views: 0, cells: [] as [string, number][] }) }))
-})
 
 // ---------------------------------------------------------------- moments
 interface Moment { id: number, text: string }
@@ -143,7 +119,6 @@ onBatch(({ events, snapshot: s }) => {
 onBeforeUnmount(() => {
   alive = false
   clearTimeout(frameTimer)
-  clearInterval(numbersTimer)
   seeing.dispose(); unsure.dispose()
   momentTimers.forEach(clearTimeout)
   if (src.value) URL.revokeObjectURL(src.value)
@@ -158,11 +133,10 @@ onBeforeUnmount(() => {
       <svg class="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 4 4 4-4 4" /></svg>
     </button>
     <div v-if="open" class="body">
-      <figure class="frame">
+      <figure class="frame" :class="{ has: src && cameraLive }">
         <img v-if="src && cameraLive" :src="src" alt="Latest camera frame, with what the vision model found drawn on it">
         <figcaption v-else>{{ mock ? 'No camera in demo mode' : 'Waiting for the camera…' }}</figcaption>
       </figure>
-      <p v-if="numbers" class="numbers">{{ numbers }}</p>
 
       <div class="lines" aria-live="polite">
         <Transition name="line" mode="out-in">
@@ -173,22 +147,6 @@ onBeforeUnmount(() => {
         </Transition>
       </div>
 
-      <div v-if="certainty" class="cert">
-        <span class="label">How sure the scan is</span>
-        <div class="sides">
-          <div v-for="side in certainty" :key="side.col" class="side" :title="`${name(side.col)} side: ${side.views} look${side.views === 1 ? '' : 's'}`">
-            <div class="g">
-              <i
-                v-for="(cell, i) in (side.cells.length ? side.cells : Array(9).fill(['?', 0]))" :key="i"
-                :style="{ background: SWATCH[cell[0]] ?? 'transparent', opacity: cell[0] === '?' ? 1 : 0.25 + 0.75 * cell[1] }"
-                :class="{ unk: cell[0] === '?' }"
-              />
-            </div>
-            <span class="views">{{ side.views || '' }}</span>
-          </div>
-        </div>
-        <span class="hint">Faint = not sure yet. Each look at a side adds evidence.</span>
-      </div>
 
       <TransitionGroup v-if="moments.length" tag="ul" name="moment" class="moments">
         <li v-for="m in moments" :key="m.id">{{ m.text }}</li>
@@ -221,21 +179,13 @@ onBeforeUnmount(() => {
   margin: 0; aspect-ratio: 4 / 3; border-radius: 10px; overflow: hidden;
   background: #111113; display: grid; place-items: center;
 }
-img { width: 100%; height: 100%; object-fit: cover; display: block; }
+/* the whole frame at its own shape (portrait from the glasses), never cropped; capped in height */
+.frame.has { aspect-ratio: auto; background: none; }
+img { display: block; max-width: 100%; max-height: min(46vh, 420px); width: auto; height: auto; object-fit: contain; border-radius: 10px; }
 figcaption { font-size: 12.5px; color: var(--text-3); }
-.numbers { margin: 8px 2px 0; font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
-.lines { margin-top: 10px; display: grid; gap: 6px; }
+.lines { margin-top: 12px; display: grid; gap: 6px; }
 .line { margin: 0; font-size: 13.5px; line-height: 1.45; color: var(--text); }
 .line.sub { font-size: 12.5px; color: var(--text-2); }
-.cert { margin-top: 12px; display: grid; gap: 7px; }
-.label { font-size: 12px; font-weight: 600; color: var(--text-2); }
-.sides { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }
-.side { display: grid; justify-items: center; gap: 3px; }
-.g { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.5px; width: 100%; aspect-ratio: 1; }
-.g i { border-radius: 2px; transition: background-color 0.3s, opacity 0.3s; }
-.g i.unk { background: rgba(255, 255, 255, 0.07) !important; }
-.views { font-size: 10.5px; color: var(--text-3); min-height: 13px; font-variant-numeric: tabular-nums; }
-.hint { font-size: 11.5px; color: var(--text-3); }
 .moments { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 6px; }
 .moments li {
   font-size: 12.5px; line-height: 1.4; color: var(--text-2);
